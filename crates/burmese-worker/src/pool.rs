@@ -1029,6 +1029,8 @@ fn child_command(inner: &Inner, args: &[String]) -> Command {
         .arg(&cfg.app)
         .arg("--socket")
         .arg(&inner.socket_path)
+        .arg("--loglevel")
+        .arg(&cfg.log_level)
         .current_dir(&cfg.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

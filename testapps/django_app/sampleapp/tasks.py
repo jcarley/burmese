@@ -3,10 +3,28 @@ import sys
 import time
 
 import redis
+from billiard.util import register_after_fork
 from celery import Task, shared_task
+from celery.utils.log import get_task_logger
 from django.conf import settings
 
 _HOG = []
+
+
+class _AfterFork:
+    """Set by billiard's after-fork hooks (as kombu/celery register them)."""
+
+    ran = False
+
+
+_AFTER_FORK = _AfterFork()
+
+
+def _after_fork(obj):
+    obj.ran = True
+
+
+register_after_fork(_AFTER_FORK, _after_fork)
 
 
 @shared_task
@@ -83,6 +101,17 @@ def procinfo():
 @shared_task
 def sys_exit(code):
     raise SystemExit(code)
+
+
+@shared_task
+def log_info(msg):
+    get_task_logger(__name__).info("task says %s", msg)
+    return msg
+
+
+@shared_task
+def after_fork_ran():
+    return _AFTER_FORK.ran
 
 
 @shared_task

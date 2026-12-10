@@ -150,6 +150,8 @@ fn init_logging(level: &str) {
 pub fn run_worker(py: Python<'_>, config: &Bound<'_, PyDict>) -> PyResult<()> {
     let cfg = worker_config(config)?;
     let level = opt::<String>(config, "log_level")?.unwrap_or_else(|| "info".into());
+    let mut cfg = cfg;
+    cfg.log_level = level.clone();
     let level = tracing_level(&level);
     py.detach(move || {
         init_logging(level);

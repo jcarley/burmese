@@ -350,6 +350,28 @@ def test_derived_memory_limit_below_baseline_does_not_churn(burmese, tmp_path):
     assert len(re.findall(r"worker \d+ ready \(pid", log)) == 2, log  # never re-forked
 
 
+def test_task_logger_info_shown_at_info_level(burmese):
+    # The fixture runs `-l info`, like `celery worker -l info` (which prints it).
+    proc = burmese()
+    assert _tasks().log_info.delay("hello-from-task").get(timeout=15) == "hello-from-task"
+    line = "sampleapp.tasks.log_info["
+    wait_for(lambda: "task says hello-from-task" in _log(proc), timeout=10)
+    shown = [ln for ln in _log(proc).splitlines() if "task says hello-from-task" in ln]
+    assert line in shown[0] and "INFO" in shown[0], shown
+
+
+def test_task_logger_info_hidden_at_warning_level(burmese):
+    proc = burmese(extra_args=["-l", "warning"])
+    assert _tasks().log_info.delay("quiet-please").get(timeout=15) == "quiet-please"
+    # Its result is stored after the output is written: nothing more will come.
+    assert "quiet-please" not in _log(proc)
+
+
+def test_billiard_after_fork_hooks_run_in_workers(burmese):
+    burmese()
+    assert _tasks().after_fork_ran.delay().get(timeout=15) is True
+
+
 def test_consumes_task_queues_without_q(burmese):
     burmese(extra_env={"BURMESE_TEST_TASK_QUEUES": "celery,routed"})
     res = _tasks().add.apply_async((4, 5), queue="routed")

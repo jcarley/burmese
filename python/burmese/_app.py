@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -32,3 +33,40 @@ def load_app(spec: str) -> Celery:
     app.loader.import_default_modules()
     app.tasks  # noqa: B018 - accessing the registry finalizes the app
     return app
+
+
+def setup_logging(app: Celery, loglevel: str) -> None:
+    """Task logging as ``celery worker -l LEVEL`` sets it up.
+
+    Without it, ``get_task_logger(__name__).info(...)`` in a task goes
+    nowhere. With ``worker_hijack_root_logger`` (the default) and a root
+    logger nobody configured (no handlers, e.g. no Django ``LOGGING`` for
+    it), log to stderr at ``loglevel`` in Celery's formats; the supervisor
+    forwards children's stderr to its own log. Unlike Celery, a root logger
+    the app already configured is left alone.
+    """
+    import logging
+
+    from celery.app.log import TaskFormatter
+
+    if not app.conf.worker_hijack_root_logger:
+        return
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    level = logging.getLevelName(loglevel.upper())
+    if not isinstance(level, int):
+        level = logging.WARNING
+
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter(app.conf.worker_log_format))
+    root.addHandler(handler)
+    root.setLevel(level)
+
+    # Celery's task logger: its own handler and format (task name and id).
+    task_logger = logging.getLogger("celery.task")
+    task_handler = logging.StreamHandler(sys.stderr)
+    task_handler.setFormatter(TaskFormatter(app.conf.worker_task_log_format))
+    task_logger.addHandler(task_handler)
+    task_logger.setLevel(level)
+    task_logger.propagate = False

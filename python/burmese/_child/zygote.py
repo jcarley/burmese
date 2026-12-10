@@ -23,13 +23,14 @@ import threading
 import traceback
 from typing import Any
 
-from burmese._app import load_app
+from burmese._app import load_app, setup_logging
 from burmese._child import worker
 from burmese._child.worker import FrameBuffer, connect, encode
 
 
-def main(app_spec: str, socket_path: str) -> int:
+def main(app_spec: str, socket_path: str, loglevel: str = "WARNING") -> int:
     app = load_app(app_spec)
+    setup_logging(app, loglevel)  # before forking: workers inherit it
     tasks = sorted(app.tasks.keys())
     _close_django_connections()
     gc.collect()
@@ -88,6 +89,7 @@ def _fork(app: Any, socket_path: str, worker_id: int, threads: int, sock: socket
             os.close(fd)
         sock.close()
         random.seed()
+        _run_after_forkers()
         code = worker.serve(app, socket_path, worker_id, threads)
     except BaseException:  # noqa: BLE001
         traceback.print_exc()
@@ -98,6 +100,18 @@ def _fork(app: Any, socket_path: str, worker_id: int, threads: int, sock: socket
         finally:
             os._exit(code)
     return 0  # unreachable
+
+
+def _run_after_forkers() -> None:
+    """Run billiard's ``register_after_fork`` hooks, as billiard's own
+    ``Process`` does in a forked child: kombu and Celery use them to drop
+    connection pools and other state that must not be shared across a fork.
+    Each hook's exceptions are caught (and logged) by billiard."""
+    try:
+        from billiard.util import _run_after_forkers as run
+    except ImportError:  # also a billiard without it
+        return
+    run()
 
 
 def _reap(sock: socket.socket, children: dict[int, int]) -> None:

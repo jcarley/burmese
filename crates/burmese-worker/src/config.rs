@@ -44,6 +44,9 @@ pub struct WorkerConfig {
     pub max_memory_per_child_kib: Option<u64>,
     /// Celery `worker_max_tasks_per_child`.
     pub max_tasks_per_child: Option<u64>,
+    /// `-l`: the log level (a Celery level name) the children log task
+    /// output at (see `burmese._child`).
+    pub log_level: String,
     /// How long a launched worker process may take to say hello before it is
     /// killed and relaunched; `None`: [`WorkerConfig::launch_timeout`]'s default.
     pub launch_timeout: Option<Duration>,
@@ -72,6 +75,7 @@ impl WorkerConfig {
             shutdown_timeout: None,
             max_memory_per_child_kib: None,
             max_tasks_per_child: None,
+            log_level: "info".into(),
             launch_timeout: None,
             connection_retry_on_startup: true,
             connection_max_retries: Some(100),
