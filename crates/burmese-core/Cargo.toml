@@ -9,6 +9,14 @@ serde_json = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[features]
+testing = ["dep:tokio"]
 
 [lints]
 workspace = true
