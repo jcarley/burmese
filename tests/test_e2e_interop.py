@@ -123,14 +123,34 @@ def test_mixed_fleet_exactly_once(django_app, redis_client, tmp_path):
             assert by_burmese & by_celery == set(), "a task ran on both workers"
             assert by_burmese | by_celery == all_ids
 
-            # Burmese-side single execution: every record is a finished first
-            # attempt, and no message is left to be redelivered.
-            for tid in by_burmese:
-                rec = redis_client.hgetall(f"burmese:task:{tid}")
-                assert rec[b"state"] == b"SUCCESS", (tid, rec)
-                assert rec[b"retries"] == b"0", (tid, rec)
-            assert redis_client.hlen("unacked") == 0
-            assert redis_client.llen("celery") == 0
+            # Burmese-side single execution: every record reaches a finished first
+            # attempt (records are written at Received and reach SUCCESS only
+            # after the result store, so poll), and no message is left to be
+            # redelivered. Gap: a Burmese double-run of one message would still
+            # leave a single retries-0 record; the hooked before_start count
+            # above covers that path.
+            def not_done():
+                bad = {}
+                for tid in by_burmese:
+                    rec = redis_client.hgetall(f"burmese:task:{tid}")
+                    if rec.get(b"state") != b"SUCCESS" or rec.get(b"retries") != b"0":
+                        bad[tid] = rec
+                return bad
+
+            def settled():
+                return (
+                    not not_done()
+                    and redis_client.hlen("unacked") == 0
+                    and redis_client.llen("celery") == 0
+                )
+
+            try:
+                wait_for(settled, timeout=60)
+            except TimeoutError:
+                pass
+            assert not_done() == {}, "Burmese records not a finished first attempt"
+            assert redis_client.hlen("unacked") == 0, "messages left in unacked"
+            assert redis_client.llen("celery") == 0, "messages left in the queue"
             assert by_burmese and by_celery, "both workers should have taken work"
         finally:
             stop_worker(burmese)
@@ -164,7 +184,7 @@ def _burmese_running(redis_client):
 
 
 def _pss_with_16_in_flight(proc, running):
-    sleeps = [_tasks().sleep_for.delay(3) for _ in range(16)]
+    sleeps = [_tasks().sleep_for.delay(5) for _ in range(16)]
     wait_for(lambda: running() == 16, timeout=10)
     pss = _tree_pss(proc.pid)
     for r in sleeps:
