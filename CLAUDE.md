@@ -23,7 +23,7 @@ A Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a ma
 - `crates/burmese-redis`: Redis broker/result backend (the only crate that may use the `redis` crate).
 - `crates/burmese-worker`: worker supervisor and process pool (`sizing`, `config`, `ipc`, `pool`). The pool talks to `python -m burmese._child {zygote|worker}` (`python/burmese/_child/`) over newline-delimited JSON on a Unix socket; its integration tests need `BURMESE_PY` (`make test-rust` sets it).
 - `crates/burmese-py`: PyO3 extension, built as `burmese._native` (abi3-py310). Its `extension-module` feature is enabled only by maturin, so plain `cargo build/test` links normally.
-- `python/burmese/`: the Python package (`__init__.py`, `cli.py` stub). `pyproject.toml` configures maturin; `tests/` holds pytest tests.
+- `python/burmese/`: the Python package. `cli.py` is the `burmese -A APP worker` CLI (also `python -m burmese`); it loads the app only to read config, then calls `_native.run_worker`, which runs `burmese_worker::run` (tokio supervisor, zygote-forked pool, consumer, SIGINT/SIGTERM warm then cold shutdown). `_child/` holds the zygote and worker-process code. `pyproject.toml` configures maturin; `tests/` holds pytest tests (`tests/workers.py` starts Celery or Burmese workers as subprocesses).
 - Dev Python is pinned to 3.12 (`.python-version`); `make dev` creates `.venv` with uv and runs `maturin develop`.
 
 New crates go under `crates/` and are picked up by the `members` glob. Update this file as more pieces land.
@@ -42,6 +42,8 @@ cargo test -p <crate> <test_name>    # run a single Rust test (substring match o
 cargo test -- --nocapture            # show println! output from tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
+
+cd testapps/django_app && ../../.venv/bin/burmese -A proj worker -l info   # run the test app's worker
 
 make up                              # start Redis for tests (localhost:6379), waits for healthy
 make status                          # docker compose ps

@@ -26,7 +26,10 @@ pub struct WorkerConfig {
     pub start_method: StartMethod,
     pub queues: Vec<String>,
     pub hostname: String,
+    /// Broker settings; the task-state store uses this Redis too.
     pub redis: burmese_redis::RedisConfig,
+    /// Celery `result_backend` URL when it differs from the broker's.
+    pub result_backend_url: Option<String>,
     pub restore_interval: Duration,
     /// `None` waits for running jobs without limit.
     pub shutdown_timeout: Option<Duration>,
@@ -48,6 +51,7 @@ impl WorkerConfig {
             queues: vec!["celery".into()],
             hostname: default_hostname(),
             redis: burmese_redis::RedisConfig::default(),
+            result_backend_url: None,
             restore_interval: Duration::from_secs(10),
             shutdown_timeout: None,
             max_memory_per_child_kib: None,

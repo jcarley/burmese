@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,13 +20,14 @@ def wait_for(pred, timeout=15):
     raise TimeoutError(f"condition not met within {timeout}s")
 
 
-def _spawn(cmd, log_path):
+def _spawn(cmd, log_path, env=None):
     # Worker output goes to a file (never an undrained PIPE: `noisy` prints 10k lines).
     log = open(log_path, "wb") if log_path else subprocess.DEVNULL
     try:
         return subprocess.Popen(
             cmd,
             cwd=APP_DIR,
+            env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -44,20 +46,54 @@ def start_celery_worker(concurrency=2, log_path=None):
     return _spawn(cmd, log_path)
 
 
-def start_burmese_worker(concurrency=2, extra_args=(), log_path=None):
-    """Run `burmese -A proj worker -c N` (implemented in Task 13)."""
-    raise NotImplementedError("burmese worker lands in Task 13")
+def start_burmese_worker(concurrency=2, extra_args=(), log_path=None, ready_timeout=30):
+    """Run `burmese -A proj worker [-c N] ...` and wait until it logs ``ready.``.
+
+    ``concurrency=None`` leaves out ``-c`` (so ``--processes``/``--threads``
+    aren't capped). The worker runs in its own session, so its pool children
+    share its process group (``os.killpg(proc.pid, ...)`` reaches them all).
+    """
+    if log_path is None:
+        fd, log_path = tempfile.mkstemp(prefix="burmese-worker-", suffix=".log")
+        os.close(fd)
+    log_path = Path(log_path)
+    cmd = [sys.executable, "-m", "burmese", "-A", "proj", "worker", "-l", "info"]
+    if concurrency is not None:
+        cmd += ["-c", str(concurrency)]
+    cmd += list(extra_args)
+    env = {
+        **os.environ,
+        "BURMESE_TEST_REDIS_URL": os.environ.get(
+            "BURMESE_TEST_REDIS_URL", "redis://localhost:6379/15"
+        ),
+        "DJANGO_SETTINGS_MODULE": "proj.settings",
+    }
+    proc = _spawn(cmd, log_path, env=env)
+
+    def ready():
+        if proc.poll() is not None:
+            raise RuntimeError(f"burmese worker exited early:\n{log_path.read_text()}")
+        return " ready." in log_path.read_text(errors="replace")
+
+    try:
+        wait_for(ready, timeout=ready_timeout)
+    except BaseException:
+        stop_worker(proc)
+        raise
+    return proc
 
 
 def stop_worker(proc, timeout=10):
-    if proc.poll() is not None:
-        return
-    proc.send_signal(signal.SIGTERM)
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    """SIGTERM the worker, SIGKILL its whole group after ``timeout``, and in
+    any case SIGKILL whatever is left in the group (no leaked children)."""
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # whole group: pool children too
-        except ProcessLookupError:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             pass
-        proc.wait()
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # whole group: pool children too
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()

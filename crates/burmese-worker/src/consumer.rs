@@ -118,6 +118,12 @@ impl Consumer {
         Ok(())
     }
 
+    /// How many jobs `run` left running at its shutdown timeout (without
+    /// taking them, unlike [`Self::drain_detached`]).
+    pub fn detached_count(&self) -> usize {
+        self.inner.detached().len()
+    }
+
     /// Waits up to `limit` for jobs `run` left running at its shutdown timeout,
     /// so their results are stored and recorded. Returns how many were still
     /// running at `limit`; those are detached and no longer awaitable.

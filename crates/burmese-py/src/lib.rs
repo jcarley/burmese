@@ -3,6 +3,7 @@
 use pyo3::prelude::*;
 
 pub mod convert;
+pub mod worker;
 
 /// The crate version, re-exported to Python as `burmese.__version__`.
 #[pyfunction]
@@ -15,6 +16,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(convert::loads, m)?)?;
     m.add_function(wrap_pyfunction!(convert::dumps, m)?)?;
+    m.add_function(wrap_pyfunction!(worker::run_worker, m)?)?;
     m.add("EncodeError", m.py().get_type::<convert::EncodeError>())?;
     Ok(())
 }
