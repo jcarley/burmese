@@ -42,7 +42,7 @@ Burmese is a Rust replacement for Celery, Redis-only, that Python users adopt wi
   - Result fields: `status`, `result`, `traceback`, `children`, `date_done`, `task_id`. JSON exceptions are `{exc_type, exc_message, exc_module}`.
   - `self.retry()` republishes a new message with the **same task id** and a `countdown`/`eta` (default 180s), then raises `Retry`.
 - **kombu `main` (unreleased) changes the consume path** to an atomic Lua pop plus "wake" lists. The Redis broker must be built so it can support either path.
-- **Python execution runs in separate child processes** managed by the Rust worker, like Celery's prefork pool. The GIL rules out real parallelism inside one process, and isolation means a crashing task can't take down the worker.
+- **Memory per unit of concurrency is a core goal.** Celery's one-process-per-slot prefork model OOMs memory-limited containers and caps scale-out. Burmese runs tasks as *M processes × N threads* forked from a preloaded parent (see Execution model). Research: `docs/research/2026-12-09-execution-model-memory.md`.
 - **Django 5.0+ (so Python 3.10+)** for the test app and the admin module. Also test against the latest Django.
 - **Installed Celery 5.3+** must work for iterations 1–4, while the worker imports the app's own Celery. CI tests against 5.3 and 5.7. Rely only on Celery internals that are stable across that range. The wire target stays 5.7.x; version-specific wire features (e.g., 5.7's chord `.d`/`.c` keys) are handled per version in iteration 6.
 - **Platforms: Linux and macOS only.** No Windows support. Unix process and signal semantics may be assumed. Builds are local for now; PyPI publishing is in the backlog.
@@ -69,6 +69,27 @@ The user chose **B**, because the point of Burmese is that Rust does the work, a
 - Schedule ownership: `beat_schedule` seeds the store once. After that the admin owns every entry. On later starts, entries newly added to config are added, but admin edits and deletes are never undone by a deploy.
 - Mixed fleets: the dashboard shows tasks run by real Celery workers in reduced form (final state, result, error, read from `celery-task-meta-*` through `ResultBackend`) and labels them as run by a Celery worker.
 - Celery 5.3+ supported while the worker imports the app's Celery; Linux and macOS only.
+- Execution model: M processes × N threads, forked from a preloaded "zygote", with graceful memory-based recycling (below). The user's tasks are mostly I/O-bound (HTTP, email, DB), with very few heavy-computation tasks.
+
+## Execution model
+
+- **What Rust owns** (the supervisor, inside the `burmese` launcher process): Redis consume and ack, ETA timers, results, dashboard records, dispatch, and supervision, all outside the GIL. Python runs only task code, behind a narrow "run this job / here is the outcome" interface. This follows Temporal's sdk-core split.
+- **The zygote.** The supervisor starts one single-threaded Python *zygote* process. It imports the user's app (Django included), closes DB connections, runs `gc.collect(); gc.freeze()`, and then only forks worker processes on request.
+  - Nothing that starts threads, or opens sockets that would be shared, may run in the zygote.
+  - The tokio supervisor itself never forks.
+- **Worker processes** run a pool of N Python threads each and take up to N jobs at a time from the supervisor. Django's `close_old_connections()` runs around every job.
+- **Sizing:**
+  - `-c/--concurrency` keeps Celery's meaning: total concurrent tasks per worker node.
+  - New `--processes M` defaults to the container's CPU limit (cgroup v2 `cpu.max`, else the CPU count).
+  - New `--threads N` defaults to `ceil(c / M)`. With no `-c`, N defaults to 8, so c = M × 8.
+  - `--threads 1` gives Celery-prefork-like behavior: one task per process, killable, no thread-safety concerns. This is the recommended setting for a separate worker serving a queue of heavy CPU tasks.
+- **Memory guard:**
+  - Each worker process's RSS is sampled. A worker over its limit is *drained*: it gets no new jobs, finishes the ones in flight, exits, and the zygote forks a replacement.
+  - The limit is `worker_max_memory_per_child` (Celery key, KiB) if set. Otherwise, when cgroup v2 `memory.max` is set, it is `0.8 × memory.max / M` after subtracting the supervisor's and zygote's own usage.
+  - `worker_max_tasks_per_child` drains the same way.
+- **Killing:** a Python thread can't be killed. A soft time limit raises `SoftTimeLimitExceeded` in the task thread (async exception, delivered between bytecodes). A hard limit, or `revoke(terminate=True)`, kills the whole worker process. Its other in-flight tasks then fail with `WorkerLostError`, or are redelivered under `acks_late`. This is documented, and `--threads 1` avoids it.
+- **Fallback:** `--start-method spawn` starts workers fresh instead of forking. It's for fork-unsafe environments; macOS system frameworks can make fork unsafe.
+- **Future executors behind the same seam:** an asyncio executor for `async def` tasks, and free-threaded CPython once psycopg/Django support it. Subinterpreters are ruled out: PyO3 modules can't load in them.
 
 ## Repository layout (Claude's proposal; the user accepted the direction)
 
@@ -115,7 +136,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
   - kombu-compatible `unacked` / `unacked_index` bookkeeping, ack, and the visibility-timeout restore sweep using `unacked_mutex`. Must coexist with real Celery workers on the same keys.
   - Results via `SETEX` + `PUBLISH`, never overwriting a stored `SUCCESS`.
 - `burmese-worker`:
-  - Supervisor plus N Python child processes (`-c`).
+  - Supervisor, zygote, and M worker processes × N threads, sized as in Execution model (`-c`, `--processes`, `--threads`).
+  - Memory guard and `worker_max_tasks_per_child` draining and re-forking, plus replacement of crashed workers. Memory is the user's core pain, so this ships in iteration 1.
   - Each child imports the user's Celery app (`-A proj`, Django settings honored), looks up the task in `app.tasks`, and calls it. Bound tasks get a correct enough `self.request` for `self.retry()` to work.
   - Outcomes: return value → `SUCCESS`; exception → `FAILURE` with traceback; `Retry` → `RETRY`.
   - **Task class hooks fire as under Celery** *(Claude's call)*: `before_start`, `on_success`, `on_failure`, `on_retry`, `after_return`. Apps commonly put alerting and cleanup in a custom `base=` class, and losing those silently would break the "unmodified app" promise in a way tests miss. `current_task` / the request context is set for the duration of the call.
@@ -125,8 +147,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
   - `expires` is honored (`REVOKED`).
   - Warm shutdown requeues held messages.
 - Dashboard records: on received / started / succeeded / failed / retried, the worker writes per-task lifecycle records through `TaskStateStore` (Burmese-owned keys, own namespace, with retention).
-- CLI: `burmese -A proj worker` with `-Q`, `-c`, `-n`, `-l`.
-- **Done when:** the unmodified Django test app, running on Celery, sends tasks that a Burmese worker executes. `AsyncResult.get()` returns results and raises for failures. Retried tasks retry and eventually succeed or fail. A real `celery worker` and a Burmese worker can share the queue without losing or duplicating messages.
+- CLI: `burmese -A proj worker` with `-Q`, `-c`, `--processes`, `--threads`, `--start-method`, `-n`, `-l`.
+- **Done when:** a Burmese worker with c=16 uses well under half the memory (summed PSS) of `celery worker -c 16` on the test app under the same I/O-bound load. And the unmodified Django test app, running on Celery, sends tasks that a Burmese worker executes. `AsyncResult.get()` returns results and raises for failures. Retried tasks retry and eventually succeed or fail. A real `celery worker` and a Burmese worker can share the queue without losing or duplicating messages.
 
 ### Iteration 2: Dashboard v1 (basic task view)
 
@@ -153,9 +175,9 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 ### Iteration 4: Task options and reliability
 
 - `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout`, `ignore_result`, `track_started` (`STARTED`).
-- `time_limit` (kill the child and replace it) and `soft_time_limit` (`SoftTimeLimitExceeded` in Python).
+- `soft_time_limit` (`SoftTimeLimitExceeded` raised in the task thread) and `time_limit` (kill the worker process; other in-flight tasks in it get `WorkerLostError`; documented, with `--threads 1` as the Celery-identical option).
 - `rate_limit` (per task, per worker).
-- `max_tasks_per_child`, prefetch (`worker_prefetch_multiplier`), cold shutdown, and the Celery config keys that drive these.
+- Prefetch (`worker_prefetch_multiplier`), cold shutdown, and the Celery config keys that drive these.
 - **Done when:** each option behaves as Celery documents, checked against the same task under real Celery.
 
 ### Iteration 5: Python package as a drop-in (Celery leaves the environment)
@@ -200,14 +222,16 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - Compression.
 - `solar` schedules.
 - A non-Django dashboard.
-- Pools other than processes (threads, gevent-equivalent).
+- asyncio executor for `async def` tasks.
+- Free-threaded CPython executor (ship `cp3xxt`/`abi3t` wheels once psycopg 3 supports it).
+- jemalloc option for worker processes.
 - PyPI publishing (manylinux/macOS wheels, abi3 decision).
 - Showing in-flight state for tasks run by real Celery workers (via `celeryev`).
 
 ## Left to the builder
 
 - Crate-internal design, async runtime choice and Redis client choice.
-- The IPC between the supervisor and the Python child processes.
+- The IPC between the supervisor, zygote and worker processes.
 - Burmese's own Redis key schema for dashboard records and the worker registry, and the retention defaults (must not collide with Celery/kombu keys).
 - Admin look and feel (stock Django admin styling is fine).
 - What to do with messages the worker can't handle yet (non-JSON content type, unknown task name, canvas `embed` before iteration 6). Default to Celery's behavior where it has one: for an unknown task, log, ack and store `FAILURE` (`NotRegistered`), as Celery 5.7's `on_unknown_task` does. Otherwise log clearly and never loop on redelivery.
