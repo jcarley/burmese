@@ -72,6 +72,20 @@ def hog(mb):
 
 
 @shared_task
+def procinfo():
+    """[pid, peak RSS in KiB] of the process running the task."""
+    import resource
+
+    maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return [os.getpid(), maxrss // 1024 if sys.platform == "darwin" else maxrss]
+
+
+@shared_task
+def sys_exit(code):
+    raise SystemExit(code)
+
+
+@shared_task
 def count_users():
     from django.contrib.auth.models import User
 

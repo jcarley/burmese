@@ -1,9 +1,42 @@
-"""Entry point for Burmese worker processes (``python -m burmese._child``).
+"""Entry point for Burmese child processes.
 
-The zygote and worker modes arrive with the process pool.
+    python -m burmese._child zygote --app SPEC --socket PATH
+    python -m burmese._child worker --app SPEC --socket PATH --worker-id N --threads N
+
+``zygote`` loads the app once and forks worker processes on request.
+``worker`` is ``--start-method spawn``: it loads the app itself and serves.
 """
 
-import sys
+import signal
+
+# First: a terminal's Ctrl-C reaches the whole process group, and only the
+# supervisor decides when to shut down.
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+import argparse  # noqa: E402
+import sys  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m burmese._child")
+    parser.add_argument("mode", choices=["zygote", "worker"])
+    parser.add_argument("--app", required=True)
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--worker-id", type=int, default=0)
+    parser.add_argument("--threads", type=int, default=1)
+    args = parser.parse_args(argv)
+
+    if args.mode == "zygote":
+        from burmese._child.zygote import main as zygote_main
+
+        return zygote_main(args.app, args.socket)
+
+    from burmese._app import load_app
+    from burmese._child.worker import serve
+
+    app = load_app(args.app)
+    return serve(app, args.socket, args.worker_id, args.threads, tasks=sorted(app.tasks.keys()))
+
 
 if __name__ == "__main__":
-    sys.exit("burmese._child: worker process modes are not implemented yet")
+    sys.exit(main())
