@@ -1,8 +1,15 @@
 //! Celery result-backend metadata (`celery-task-meta-<id>` payload).
 use crate::protocol::{ProtocolError, parse_time};
 use crate::state::TaskState;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use serde_json::{Map, Value, json};
+
+/// `date_done` at the precision it is stored with (microseconds, like Python),
+/// so a meta equals its own JSON round-trip on nanosecond clocks (Linux).
+fn micros(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.with_nanosecond(t.timestamp_subsec_micros() * 1000)
+        .unwrap_or(t)
+}
 
 /// Celery's JSON exception encoding.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +57,7 @@ impl ResultMeta {
 
     pub fn success(task_id: String, result: Value, now: DateTime<Utc>) -> Self {
         Self {
-            date_done: Some(now),
+            date_done: Some(micros(now)),
             ..Self::base(task_id, TaskState::Success, result)
         }
     }
@@ -63,7 +70,7 @@ impl ResultMeta {
     ) -> Self {
         Self {
             traceback,
-            date_done: Some(now),
+            date_done: Some(micros(now)),
             ..Self::base(task_id, TaskState::Failure, exc.to_json())
         }
     }
@@ -83,7 +90,7 @@ impl ResultMeta {
             exc_module: "celery.exceptions".into(),
         };
         Self {
-            date_done: Some(now),
+            date_done: Some(micros(now)),
             ..Self::base(task_id, TaskState::Revoked, exc.to_json())
         }
     }
@@ -142,5 +149,34 @@ impl ResultMeta {
             group_id: opt_s("group_id"),
             parent_id: opt_s("parent_id"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    // Linux clocks have nanosecond resolution but date_done is stored with
+    // microseconds (as Python does): a meta must equal its own round-trip.
+    #[test]
+    fn nanosecond_now_roundtrips() {
+        let now = Utc.timestamp_opt(1_767_323_045, 123_456_789).unwrap();
+        let exc = ExceptionInfo {
+            exc_type: "ValueError".into(),
+            exc_message: vec![json!("x")],
+            exc_module: "builtins".into(),
+        };
+        for meta in [
+            ResultMeta::success("a".into(), json!(1), now),
+            ResultMeta::failure("b".into(), exc, None, now),
+            ResultMeta::revoked("c".into(), now),
+        ] {
+            assert_eq!(ResultMeta::from_json(&meta.to_json()).unwrap(), meta);
+            assert_eq!(
+                meta.date_done.unwrap().timestamp_subsec_nanos(),
+                123_456_000
+            );
+        }
     }
 }
