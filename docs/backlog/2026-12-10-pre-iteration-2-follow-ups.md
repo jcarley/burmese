@@ -1,6 +1,6 @@
 # Follow-ups to finish before iteration 2
 
-The final review of iterations 0–1 left these four items open. They didn't block the merge, but each one is a gap in the drop-in promise or a correctness edge case. Fix them before starting iteration 2 (dashboard v1). They're listed most urgent first.
+The final review of iterations 0–1 left these four items open (items 5 and 6, at the end, came up while fixing them). They didn't block the merge, but each one is a gap in the drop-in promise or a correctness edge case. Fix them before starting iteration 2 (dashboard v1). They're listed most urgent first.
 
 ## 1. Unknown `broker_transport_options` keys stop the worker from starting
 
@@ -49,3 +49,21 @@ The final review of iterations 0–1 left these four items open. They didn't blo
   - A hello that arrives while the slot is `Gone` (between the kill and the relaunch) is also accepted. That case recovers through EOF.
 - **Fix:** Either tag fork requests and hellos with the launch generation and refuse a hello whose generation doesn't match, or refuse a hello for a slot that already has a running connection (and kill that process).
 - **Test:** A unit test with a fake zygote that answers the first fork request after the deadline. Assert the slot ends up with exactly one live worker and that the extra pid is killed.
+
+# Found while fixing the four items above
+
+Neither blocks iteration 2. Both are about the test setup, not the worker.
+
+## 5. `restore_many_reuses_one_connection` is flaky
+
+- **Where:** `crates/burmese-redis/tests/restore.rs`, `restore_many_reuses_one_connection` (the `after - before == one` assertion) and its `connections_received` helper.
+- **Problem:** The test counts connections with Redis's server-wide `total_connections_received`. Any other client connecting during `restore_many` (another test in the same binary, a reconnecting connection manager) bumps the counter. It failed twice under `make test` on 2026-12-10 and passed on reruns, alone and in the full suite.
+- **Fix:** Count only the connections this broker opens, not the server's total. For example, a test-only connect counter on `RedisBroker` next to the existing `with_brpop_deadline_margin` hook, or the new client ids in `CLIENT LIST` that belong to this process.
+- **Test:** Run `make test-rust` in a loop (say 20 times) with no failures.
+
+## 6. `make test` can run the Python tests against a stale extension
+
+- **Where:** `Makefile` (`test`, `test-python`).
+- **Problem:** The Python tests import the compiled `burmese._native`, which only `make dev` (`maturin develop`) rebuilds. After a change to the Rust crates, `make test` runs the Rust tests on the new code and the Python tests on the old extension. A test of new behavior then fails for no visible reason, and a real regression can pass unnoticed. This happened with follow-up 3.
+- **Fix:** Rebuild the extension before the Python tests: a `develop` target (`uv run maturin develop`) that `test-python` depends on. If that's too slow for every run, at least note "run `make dev` after Rust changes" in CLAUDE.md's Commands section.
+- **Test:** Change a Rust log message checked by a Python test, then run `make test` alone; it passes.
