@@ -323,6 +323,43 @@ async fn zygote_death_restarts_zygote() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_heavy_task_does_not_stall() {
+    // Child stdout/stderr are pipes here; the pool must keep draining them.
+    let Some(cfg) = config(1, 2) else { return };
+    let pool = start(&cfg).await;
+    let out = run(&pool, "noisy", vec![]).await;
+    assert_eq!(out.result, json!("quiet"), "{out:?}");
+    let out = run(&pool, "add", vec![json!(2), json!(2)]).await;
+    assert_eq!(out.result, json!(4), "{out:?}");
+    stop(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill_fails_in_flight_jobs_now() {
+    let Some(cfg) = config(1, 1) else { return };
+    let pool = start(&cfg).await;
+    let slot = timeout(T, pool.acquire()).await.unwrap();
+    let sleeper = tokio::spawn(slot.run(job("sleep_for", vec![json!(30)])));
+    timeout(T, async {
+        while pool.workers().first().is_none_or(|w| w.in_flight == 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pid = pool.workers()[0].pid as u64;
+    pool.kill();
+    let out = timeout(Duration::from_secs(2), sleeper)
+        .await
+        .expect("kill resolves in-flight jobs")
+        .unwrap();
+    assert_eq!(out.exception.unwrap().exc_type, "WorkerLostError");
+    assert!(wait_dead(pid).await, "worker outlived kill");
+    drop(pool);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrency_bounds_in_flight() {
     // 2 processes x 2 threads, but c = 3: a fourth job waits.
     let Some(mut cfg) = config(2, 2) else { return };

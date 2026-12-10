@@ -396,10 +396,12 @@ impl ProcessPool {
         )
         .await;
         inner.cancel.cancel(); // anything still running is killed (kill_on_drop)
+        inner.fail_all_in_flight(ExitStatus::Unknown);
         let _ = std::fs::remove_dir_all(&inner.socket_dir);
     }
 
-    /// Abort: SIGKILL the zygote and every worker now. In-flight jobs are lost.
+    /// Abort: SIGKILL the zygote and every worker now. In-flight jobs fail
+    /// with `WorkerLostError` right away.
     pub fn kill(&self) {
         let inner = &self.inner;
         inner.kill_workers();
@@ -411,6 +413,7 @@ impl ProcessPool {
         }
         drop(st);
         inner.cancel.cancel();
+        inner.fail_all_in_flight(ExitStatus::Signal(libc::SIGKILL));
         inner.notify();
     }
 
@@ -508,6 +511,11 @@ impl Slot for PoolSlot {
             notified.as_mut().enable();
             {
                 let mut st = inner.lock();
+                if inner.cancel.is_cancelled() {
+                    // Killed or shut down: nothing will ever run it.
+                    self.release(&mut st);
+                    return Outcome::worker_lost(job.id.clone(), ExitStatus::Unknown);
+                }
                 let bound = self
                     .conn
                     .and_then(|id| st.conns.get_mut(&id))
@@ -570,6 +578,22 @@ impl Inner {
             .max_by_key(|(_, c)| (threads - c.used, Reverse(c.worker_id)))?;
         conn.used += 1;
         Some(*id)
+    }
+
+    /// After cancellation no EOF handler runs: resolve every job still in flight.
+    fn fail_all_in_flight(&self, status: ExitStatus) {
+        let mut st = self.lock();
+        let conns: Vec<Conn> = st.conns.drain().map(|(_, c)| c).collect();
+        st.phases.fill(Phase::Gone);
+        drop(st);
+        for conn in conns {
+            for (id, senders) in conn.in_flight {
+                for tx in senders {
+                    let _ = tx.send(Outcome::worker_lost(id.clone(), status));
+                }
+            }
+        }
+        self.notify();
     }
 
     fn kill_workers(&self) {
