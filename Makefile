@@ -5,7 +5,7 @@ COMPOSE ?= docker compose
 .PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures test-matrix test-linux-memory
 
 help: ## Show this help
-	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 dev: ## Create the venv and build/install burmese in develop mode
 	@test -d .venv || uv venv

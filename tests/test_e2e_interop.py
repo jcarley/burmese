@@ -110,13 +110,27 @@ def test_mixed_fleet_exactly_once(django_app, redis_client, tmp_path):
             def celery_ids():
                 return received.findall(celery_log.read_text(errors="replace"))
 
+            # Burmese writes its record around the result store and Celery's log
+            # may lag: poll until the two together account for every task.
+            def covered():
+                return burmese_ids() | set(celery_ids()) == all_ids
+
+            wait_for(covered, timeout=60)
             by_burmese = burmese_ids()
-            wait_for(lambda: len(celery_ids()) >= len(all_ids - by_burmese), timeout=30)
             by_celery = celery_ids()
             assert len(by_celery) == len(set(by_celery)), "Celery received a task twice"
             by_celery = set(by_celery)
             assert by_burmese & by_celery == set(), "a task ran on both workers"
             assert by_burmese | by_celery == all_ids
+
+            # Burmese-side single execution: every record is a finished first
+            # attempt, and no message is left to be redelivered.
+            for tid in by_burmese:
+                rec = redis_client.hgetall(f"burmese:task:{tid}")
+                assert rec[b"state"] == b"SUCCESS", (tid, rec)
+                assert rec[b"retries"] == b"0", (tid, rec)
+            assert redis_client.hlen("unacked") == 0
+            assert redis_client.llen("celery") == 0
             assert by_burmese and by_celery, "both workers should have taken work"
         finally:
             stop_worker(burmese)
@@ -137,11 +151,21 @@ def _tree_pss(pid):
     return total
 
 
-def _pss_with_16_in_flight(proc, redis_client):
+def _celery_running(django_app):
+    active = django_app.control.inspect(timeout=1).active() or {}
+    return sum(len(tasks) for tasks in active.values())
+
+
+def _burmese_running(redis_client):
+    return sum(
+        redis_client.hget(k, "state") == b"STARTED"
+        for k in redis_client.scan_iter("burmese:task:*")
+    )
+
+
+def _pss_with_16_in_flight(proc, running):
     sleeps = [_tasks().sleep_for.delay(3) for _ in range(16)]
-    # All 16 have left the queue (the workers hold them); give them a moment to start.
-    wait_for(lambda: redis_client.llen("celery") == 0, timeout=10)
-    time.sleep(1)
+    wait_for(lambda: running() == 16, timeout=10)
     pss = _tree_pss(proc.pid)
     for r in sleeps:
         r.get(timeout=30)
@@ -152,7 +176,7 @@ def _pss_with_16_in_flight(proc, redis_client):
 def test_memory_vs_celery(django_app, redis_client, tmp_path):
     celery = _start_celery(16, tmp_path / "celery-worker.log", timeout=120)
     try:
-        celery_pss = _pss_with_16_in_flight(celery, redis_client)
+        celery_pss = _pss_with_16_in_flight(celery, lambda: _celery_running(django_app))
     finally:
         stop_worker(celery)
 
@@ -163,7 +187,7 @@ def test_memory_vs_celery(django_app, redis_client, tmp_path):
         ready_timeout=120,
     )
     try:
-        burmese_pss = _pss_with_16_in_flight(burmese, redis_client)
+        burmese_pss = _pss_with_16_in_flight(burmese, lambda: _burmese_running(redis_client))
     finally:
         stop_worker(burmese)
 
@@ -181,7 +205,7 @@ def test_restore_after_burmese_crash(django_app, redis_client, tmp_path, second)
     t = _tasks()
     first = start_burmese_worker(concurrency=2, log_path=tmp_path / "first.log")
     try:
-        r = t.add.apply_async((20, 22), countdown=2)
+        r = t.add.apply_async((20, 22), countdown=5)
         wait_for(lambda: redis_client.hlen("unacked") == 1, timeout=10)
         os.killpg(first.pid, signal.SIGKILL)  # crash while the ETA message is held
         first.wait()
