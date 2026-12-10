@@ -113,8 +113,8 @@ TRANSPORT_OPTIONS_USED = {
     "socket_timeout",
     "socket_connect_timeout",
 }
-# Ignored: they tune connections, publishing or fanout (which Burmese doesn't
-# use), never key names or delivery semantics.
+# Ignored without a word: they tune connections, publishing or fanout (which
+# Burmese doesn't use), never key names or delivery semantics.
 TRANSPORT_OPTIONS_HARMLESS = {
     "socket_keepalive",
     "socket_keepalive_options",
@@ -135,6 +135,14 @@ TRANSPORT_OPTIONS_HARMLESS = {
     "interval_step",
     "interval_max",
 }
+# Change the Redis keys kombu reads and writes: Burmese would consume the wrong
+# keys, or none, without a word.
+TRANSPORT_OPTIONS_REJECTED = {
+    "global_keyprefix",
+    "unacked_key",
+    "unacked_index_key",
+    "unacked_mutex_key",
+}
 # Accepted only at kombu's default value.
 TRANSPORT_OPTIONS_DEFAULT_ONLY = {
     "queue_order_strategy": "round_robin",
@@ -144,23 +152,34 @@ TRANSPORT_OPTIONS_DEFAULT_ONLY = {
 
 
 def _check_transport_options(options: dict[str, Any]) -> None:
-    """Raise ``ValueError`` for options Burmese can't honor.
+    """Raise ``ValueError`` for options Burmese can't honor; warn about unknown ones.
 
-    Anything that changes Redis key names (``global_keyprefix``,
-    ``unacked_key``, ...) or delivery semantics would make Burmese consume
-    the wrong keys, or none, without a word: fail at startup instead.
+    Options that change Redis key names or delivery semantics fail at startup.
+    Anything else Burmese doesn't know (AMQP-only settings such as
+    ``confirm_publish``, leftovers) is ignored with a warning, as Celery
+    ignores keys its transport doesn't use.
     """
-    bad = []
+    bad, unknown = [], []
     for key, value in options.items():
         if key in TRANSPORT_OPTIONS_USED or key in TRANSPORT_OPTIONS_HARMLESS:
             continue
-        if key in TRANSPORT_OPTIONS_DEFAULT_ONLY and value == TRANSPORT_OPTIONS_DEFAULT_ONLY[key]:
-            continue
-        bad.append(key)
+        if key in TRANSPORT_OPTIONS_DEFAULT_ONLY:
+            if value != TRANSPORT_OPTIONS_DEFAULT_ONLY[key]:
+                bad.append(key)
+        elif key in TRANSPORT_OPTIONS_REJECTED:
+            bad.append(key)
+        else:
+            unknown.append(key)
     if bad:
         raise ValueError(
             f"broker_transport_options {', '.join(sorted(bad))} not supported by Burmese "
             "(it would read different Redis keys or deliver differently than Celery)"
+        )
+    if unknown:
+        print(
+            f"warning: broker_transport_options {', '.join(sorted(unknown))} "
+            "unknown to Burmese's Redis transport; ignored",
+            file=sys.stderr,
         )
 
 

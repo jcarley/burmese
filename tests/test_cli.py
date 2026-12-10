@@ -295,10 +295,23 @@ def test_transport_options_passed_or_rejected():
         {"unacked_key": "mine"},
         {"queue_order_strategy": "priority"},
         {"ack_emulation": False},
-        {"made_up_option": 1},
     ):
         with pytest.raises(ValueError, match=next(iter(bad))):
             _config(broker_transport_options=bad)
+
+
+def test_unknown_transport_options_warn(capsys):
+    cfg = _config(broker_transport_options={"confirm_publish": True, "made_up_option": 1})
+    assert cfg["queues"] == ["celery"]
+    err = capsys.readouterr().err
+    assert err.startswith("warning:"), err
+    assert "confirm_publish, made_up_option" in err, err
+
+
+def test_unknown_transport_option_starts_with_warning(burmese):
+    proc = burmese(extra_env={"BURMESE_TEST_TRANSPORT_OPTIONS": '{"confirm_publish": true}'})
+    assert _tasks().add.delay(1, 2).get(timeout=15) == 3
+    assert "warning: broker_transport_options confirm_publish" in _log(proc)
 
 
 def test_global_keyprefix_fails_at_startup(django_app):

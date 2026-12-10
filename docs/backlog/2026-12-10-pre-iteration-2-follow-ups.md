@@ -4,6 +4,8 @@ The final review of iterations 0–1 left these four items open. They didn't blo
 
 ## 1. Unknown `broker_transport_options` keys stop the worker from starting
 
+**Done (2026-12-10):** unknown keys now warn and the worker starts; key-changing options still fail.
+
 - **Where:** `python/burmese/cli.py`, `_check_transport_options`.
 - **Problem:** Any key not on the allow-list stops startup with an error. Celery ignores unknown keys. So an app whose config also carries AMQP-only settings (e.g. `confirm_publish`) or old leftover keys won't start under Burmese. That breaks the drop-in promise.
 - **Fix:**
