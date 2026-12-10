@@ -159,16 +159,20 @@ def test_mixed_fleet_exactly_once(django_app, redis_client, tmp_path):
 
 
 def _tree_pss(pid):
+    """(PSS of the whole process tree, PSS of the root process alone)."""
     import psutil
 
     root = psutil.Process(pid)
-    total = 0
+    total = own = 0
     for p in [root, *root.children(recursive=True)]:
         try:
-            total += p.memory_full_info().pss
+            pss = p.memory_full_info().pss
         except psutil.NoSuchProcess:
-            pass
-    return total
+            continue
+        total += pss
+        if p.pid == pid:
+            own = pss
+    return total, own
 
 
 def _celery_running(django_app):
@@ -196,7 +200,7 @@ def _pss_with_16_in_flight(proc, running):
 def test_memory_vs_celery(django_app, redis_client, tmp_path):
     celery = _start_celery(16, tmp_path / "celery-worker.log", timeout=120)
     try:
-        celery_pss = _pss_with_16_in_flight(celery, lambda: _celery_running(django_app))
+        celery_pss, _ = _pss_with_16_in_flight(celery, lambda: _celery_running(django_app))
     finally:
         stop_worker(celery)
 
@@ -207,7 +211,9 @@ def test_memory_vs_celery(django_app, redis_client, tmp_path):
         ready_timeout=120,
     )
     try:
-        burmese_pss = _pss_with_16_in_flight(burmese, lambda: _burmese_running(redis_client))
+        burmese_pss, supervisor_pss = _pss_with_16_in_flight(
+            burmese, lambda: _burmese_running(redis_client)
+        )
     finally:
         stop_worker(burmese)
 
@@ -215,7 +221,8 @@ def test_memory_vs_celery(django_app, redis_client, tmp_path):
     print(
         f"\nPSS with 16 tasks in flight: celery -c 16 = {celery_pss / mib:.1f} MiB, "
         f"burmese -c 16 --processes 2 = {burmese_pss / mib:.1f} MiB "
-        f"({burmese_pss / celery_pss:.2f}x)"
+        f"({burmese_pss / celery_pss:.2f}x); burmese supervisor alone = "
+        f"{supervisor_pss / mib:.1f} MiB"
     )
     assert burmese_pss < 0.5 * celery_pss
 
