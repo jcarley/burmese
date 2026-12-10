@@ -1,0 +1,319 @@
+//! kombu-compatible consume and ack over Redis lists.
+//!
+//! Mirrors kombu 5.7's Redis transport so Burmese and Celery workers can share
+//! queues: `BRPOP` in `_brpop_start` key order, the `unacked` / `unacked_index`
+//! ack-emulation records of `QoS.append`, and `_remove_from_indices` for ack.
+use crate::RedisConfig;
+use crate::keys::{UNACKED, UNACKED_INDEX, brpop_keys, queue_of_key};
+use async_trait::async_trait;
+use burmese_core::protocol::parse_envelope;
+use burmese_core::traits::{Broker, BrokerError, Delivery, DeliveryTag};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::{RedisError, Value as RValue};
+use serde_json::Value;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{error, warn};
+
+/// Attempts at writing the unacked record after a pop. The message is already off
+/// the list, so a transient drop (the manager reconnects) must not lose it.
+const RECORD_ATTEMPTS: usize = 3;
+/// `BRPOP 0` blocks forever, so never send less than this.
+const MIN_BRPOP_TIMEOUT: Duration = Duration::from_millis(10);
+
+pub struct RedisBroker {
+    cfg: RedisConfig,
+    /// Non-blocking commands (record, ack).
+    conn: ConnectionManager,
+    /// Dedicated to `BRPOP` so a blocked pop never stalls other commands. It has no
+    /// client response timeout: giving up before the server does would let the
+    /// server pop a message nobody reads.
+    blocking: tokio::sync::Mutex<ConnectionManager>,
+    /// kombu `_queue_cycle`: round-robin order of the consumed queues.
+    cycle: std::sync::Mutex<Vec<String>>,
+}
+
+/// Result of [`RedisBroker::pop_and_record`].
+enum Popped {
+    /// Popped and recorded in `unacked` under `tag`.
+    Recorded {
+        queue: String,
+        tag: String,
+        payload: Value,
+        raw: Vec<u8>,
+    },
+    /// Popped but not JSON or without a delivery tag: logged and dropped, never
+    /// recorded (a record would be restored by the sweep and loop forever).
+    Dropped { queue: String },
+}
+
+fn redis_err(e: RedisError) -> BrokerError {
+    BrokerError::Message(format!("redis: {e}"))
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn task_id(payload: &Value) -> &str {
+    payload["headers"]["id"].as_str().unwrap_or("<unknown>")
+}
+
+/// kombu `QoS.append` value: `json.dumps([message._raw, exchange, routing_key])`.
+/// The payload's own bytes are embedded as the first element, so it is a nested
+/// object (not a JSON string) and stays byte-for-byte what was pushed.
+fn unacked_value(raw: &[u8], payload: &Value, queue: &str) -> String {
+    let info = &payload["properties"]["delivery_info"];
+    let ex = info["exchange"].as_str().unwrap_or("");
+    let rk = info["routing_key"].as_str().unwrap_or(queue);
+    let body = match std::str::from_utf8(raw) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => payload.to_string(),
+    };
+    format!("[{body}, {}, {}]", Value::from(ex), Value::from(rk))
+}
+
+/// Make the round-robin cycle hold exactly `queues`, keeping its order if it does.
+fn reconcile(cycle: &mut Vec<String>, queues: &[String]) {
+    let same = cycle.len() == queues.len() && queues.iter().all(|q| cycle.contains(q));
+    if !same {
+        *cycle = queues.to_vec();
+    }
+}
+
+/// kombu `round_robin_cycle.rotate`: move the queue just consumed to the end.
+fn rotate(cycle: &mut Vec<String>, last_used: &str) {
+    if let Some(i) = cycle.iter().position(|q| q == last_used) {
+        let q = cycle.remove(i);
+        cycle.push(q);
+    }
+}
+
+impl RedisBroker {
+    pub async fn connect(cfg: RedisConfig) -> Result<Self, BrokerError> {
+        let client = redis::Client::open(cfg.url.as_str()).map_err(redis_err)?;
+        let conn = ConnectionManager::new(client.clone())
+            .await
+            .map_err(redis_err)?;
+        let blocking = ConnectionManager::new_with_config(
+            client,
+            ConnectionManagerConfig::new().set_response_timeout(None),
+        )
+        .await
+        .map_err(redis_err)?;
+        Ok(Self {
+            cfg,
+            conn,
+            blocking: tokio::sync::Mutex::new(blocking),
+            cycle: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn brpop(
+        &self,
+        keys: &[String],
+        timeout: Duration,
+    ) -> Result<Option<(String, Vec<u8>)>, RedisError> {
+        let secs = timeout.max(MIN_BRPOP_TIMEOUT).as_secs_f64();
+        let mut conn = self.blocking.lock().await;
+        redis::cmd("BRPOP")
+            .arg(keys)
+            .arg(secs)
+            .query_async(&mut *conn)
+            .await
+    }
+
+    async fn record(&self, tag: &str, value: &str) -> Result<(), RedisError> {
+        let mut conn = self.conn.clone();
+        let mut last = None;
+        for _ in 0..RECORD_ATTEMPTS {
+            let res: Result<RValue, _> = redis::pipe()
+                .atomic()
+                .zadd(UNACKED_INDEX, tag, now_secs())
+                .ignore()
+                .hset(UNACKED, tag, value)
+                .ignore()
+                .query_async(&mut conn)
+                .await;
+            match res {
+                Ok(_) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
+
+    /// Pop one message and record it as unacked, like kombu's `_brpop_read` plus
+    /// `QoS.append`. Kept as one unit so an atomic (Lua) pop can replace it.
+    ///
+    /// Not cancel-safe: dropping the future after the server pops loses the message.
+    async fn pop_and_record(
+        &self,
+        keys: &[String],
+        timeout: Duration,
+    ) -> Result<Option<Popped>, BrokerError> {
+        let popped = match self.brpop(keys, timeout).await {
+            Ok(p) => p,
+            // The manager reconnects in the background; one retry rides over a drop.
+            Err(e) if e.is_connection_dropped() || e.is_io_error() => {
+                warn!(error = %e, "BRPOP connection lost; retrying once");
+                self.brpop(keys, timeout).await.map_err(redis_err)?
+            }
+            Err(e) => return Err(redis_err(e)),
+        };
+        let Some((key, raw)) = popped else {
+            return Ok(None);
+        };
+        let queue = queue_of_key(&key, &self.cfg).to_string();
+
+        let payload: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                error!(queue, error = %e, "dropping undecodable message (not JSON)");
+                return Ok(Some(Popped::Dropped { queue }));
+            }
+        };
+        let Some(tag) = payload["properties"]["delivery_tag"].as_str() else {
+            error!(
+                queue,
+                task_id = task_id(&payload),
+                "dropping message without properties.delivery_tag"
+            );
+            return Ok(Some(Popped::Dropped { queue }));
+        };
+        let tag = tag.to_string();
+
+        let value = unacked_value(&raw, &payload, &queue);
+        if let Err(e) = self.record(&tag, &value).await {
+            error!(
+                queue, tag, task_id = task_id(&payload), error = %e,
+                "message popped but its unacked record failed; it is lost"
+            );
+            return Err(redis_err(e));
+        }
+        Ok(Some(Popped::Recorded {
+            queue,
+            tag,
+            payload,
+            raw,
+        }))
+    }
+}
+
+#[async_trait]
+impl Broker for RedisBroker {
+    async fn receive(
+        &self,
+        queues: &[String],
+        timeout: Duration,
+    ) -> Result<Option<Delivery>, BrokerError> {
+        let keys = {
+            let mut cycle = self.cycle.lock().expect("cycle lock");
+            reconcile(&mut cycle, queues);
+            brpop_keys(&cycle, &self.cfg)
+        };
+        let Some(popped) = self.pop_and_record(&keys, timeout).await? else {
+            return Ok(None);
+        };
+        let queue = match &popped {
+            Popped::Recorded { queue, .. } | Popped::Dropped { queue } => queue.clone(),
+        };
+        rotate(&mut self.cycle.lock().expect("cycle lock"), &queue);
+
+        let Popped::Recorded {
+            queue,
+            tag,
+            payload,
+            raw,
+        } = popped
+        else {
+            return Ok(None);
+        };
+        match parse_envelope(&raw) {
+            Ok((envelope, message)) => Ok(Some(Delivery {
+                tag: DeliveryTag(tag),
+                queue,
+                envelope,
+                message,
+            })),
+            Err(e) => {
+                error!(
+                    queue, tag, task_id = task_id(&payload), error = %e,
+                    "dropping unparseable task message"
+                );
+                // Ack so the visibility sweep never restores it: a poison message must not loop.
+                self.ack(&DeliveryTag(tag)).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn ack(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
+        let mut conn = self.conn.clone();
+        let _: RValue = redis::pipe()
+            .atomic()
+            .zrem(UNACKED_INDEX, &tag.0)
+            .ignore()
+            .hdel(UNACKED, &tag.0)
+            .ignore()
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(())
+    }
+
+    /// Placeholder until Task 8 (`restore.rs`).
+    async fn restore(&self, _tag: &DeliveryTag) -> Result<(), BrokerError> {
+        Err(BrokerError::Message(
+            "RedisBroker::restore not implemented until Task 8".into(),
+        ))
+    }
+
+    /// Placeholder until Task 8 (`restore.rs`).
+    async fn restore_visible(&self) -> Result<usize, BrokerError> {
+        Err(BrokerError::Message(
+            "RedisBroker::restore_visible not implemented until Task 8".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn rotate_moves_last_used_to_end() {
+        let mut c = v(&["a", "b", "c"]);
+        rotate(&mut c, "a");
+        assert_eq!(c, v(&["b", "c", "a"]));
+        rotate(&mut c, "c");
+        assert_eq!(c, v(&["b", "a", "c"]));
+        rotate(&mut c, "zzz");
+        assert_eq!(c, v(&["b", "a", "c"]));
+    }
+
+    #[test]
+    fn reconcile_keeps_order_for_same_set() {
+        let mut c = v(&["b", "a"]);
+        reconcile(&mut c, &v(&["a", "b"]));
+        assert_eq!(c, v(&["b", "a"]));
+        reconcile(&mut c, &v(&["a", "c"]));
+        assert_eq!(c, v(&["a", "c"]));
+    }
+
+    #[test]
+    fn unacked_value_nests_payload() {
+        let raw =
+            br#"{"properties": {"delivery_info": {"exchange": "", "routing_key": "celery"}}}"#;
+        let p: Value = serde_json::from_slice(raw).unwrap();
+        let s = unacked_value(raw, &p, "celery");
+        let back: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, serde_json::json!([p, "", "celery"]));
+    }
+}

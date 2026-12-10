@@ -1,0 +1,306 @@
+//! Integration tests for the kombu-compatible Redis broker.
+//!
+//! Needs a Redis at `BURMESE_TEST_REDIS_URL` (default `redis://localhost:6379/15`; `make up`).
+//! Every test FLUSHDBs, so tests are serialized with a global mutex.
+use burmese_core::traits::Broker;
+use burmese_redis::{RedisBroker, RedisConfig, brpop_keys};
+use redis::AsyncCommands;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, MutexGuard};
+
+static SERIAL: Mutex<()> = Mutex::const_new(());
+
+fn redis_url() -> String {
+    std::env::var("BURMESE_TEST_REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379/15".into())
+}
+
+fn fixture(rel: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../burmese-core/tests/fixtures/celery-5.7")
+        .join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+async fn raw_conn() -> redis::aio::MultiplexedConnection {
+    redis::Client::open(redis_url())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap()
+}
+
+/// Lock, FLUSHDB, and connect a broker.
+async fn setup() -> (
+    MutexGuard<'static, ()>,
+    RedisBroker,
+    redis::aio::MultiplexedConnection,
+) {
+    let guard = SERIAL.lock().await;
+    let mut c = raw_conn().await;
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut c).await.unwrap();
+    let cfg = RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    };
+    let broker = RedisBroker::connect(cfg).await.unwrap();
+    (guard, broker, c)
+}
+
+fn qs(names: &[&str]) -> Vec<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+fn tag_of(payload: &str) -> String {
+    let v: Value = serde_json::from_str(payload).unwrap();
+    v["properties"]["delivery_tag"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+#[test]
+fn default_config_matches_kombu() {
+    let c = RedisConfig::default();
+    assert_eq!(c.visibility_timeout, Duration::from_secs(3600));
+    assert_eq!(c.priority_steps, vec![0, 3, 6, 9]);
+    assert_eq!(c.sep, "\x06\x16");
+    assert_eq!(c.result_expires, Some(Duration::from_secs(86400)));
+    assert_eq!(c.record_expires, Duration::from_secs(7 * 24 * 3600));
+}
+
+#[test]
+fn brpop_key_order_matches_kombu() {
+    let keys = brpop_keys(&qs(&["a", "b"]), &RedisConfig::default());
+    assert_eq!(
+        keys,
+        qs(&[
+            "a",
+            "b",
+            "a\x06\x163",
+            "b\x06\x163",
+            "a\x06\x166",
+            "b\x06\x166",
+            "a\x06\x169",
+            "b\x06\x169",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn receive_records_unacked_like_kombu() {
+    let (_g, broker, mut c) = setup().await;
+    let add = fixture("messages/add.json");
+    let tag = tag_of(&add);
+    let _: () = c.lpush("celery", &add).await.unwrap();
+
+    let d = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .expect("a delivery");
+    assert_eq!(d.tag.0, tag);
+    assert_eq!(d.queue, "celery");
+    assert_eq!(d.message.id, "00000000-0000-4000-8000-000000000001");
+
+    let rec: String = c.hget("unacked", &tag).await.unwrap();
+    let rec: Value = serde_json::from_str(&rec).unwrap();
+    let pushed: Value = serde_json::from_str(&add).unwrap();
+    assert_eq!(rec, Value::Array(vec![pushed, "".into(), "celery".into()]));
+
+    let score: f64 = c.zscore("unacked_index", &tag).await.unwrap();
+    assert!(
+        (score - now_secs()).abs() < 2.0,
+        "score {score} not within 2s of now"
+    );
+}
+
+#[tokio::test]
+async fn ack_clears_unacked() {
+    let (_g, broker, mut c) = setup().await;
+    let add = fixture("messages/add.json");
+    let _: () = c.lpush("celery", &add).await.unwrap();
+    let d = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 1);
+    broker.ack(&d.tag).await.unwrap();
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
+    assert_eq!(c.zcard::<_, usize>("unacked_index").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unacked_value_matches_fixture() {
+    let (_g, broker, mut c) = setup().await;
+    let add = fixture("messages/add.json");
+    let tag = tag_of(&add);
+    let _: () = c.lpush("celery", &add).await.unwrap();
+    broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ours: Value =
+        serde_json::from_str(&c.hget::<_, _, String>("unacked", &tag).await.unwrap()).unwrap();
+    let theirs: Value = serde_json::from_str(&fixture("unacked.json")).unwrap();
+    let (ours, theirs) = (ours.as_array().unwrap(), theirs.as_array().unwrap());
+    assert_eq!(ours.len(), theirs.len());
+    assert_eq!(ours.len(), 3);
+    assert!(
+        theirs[0].is_object() && ours[0].is_object(),
+        "payload must be nested object"
+    );
+    assert_eq!(ours[1], theirs[1]);
+    assert_eq!(ours[2], theirs[2]);
+    let keys = |v: &Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(keys(&ours[0]), keys(&theirs[0]));
+}
+
+#[tokio::test]
+async fn priority_zero_wins() {
+    let (_g, broker, mut c) = setup().await;
+    let _: () = c
+        .lpush("celery\x06\x166", fixture("messages/priority.json"))
+        .await
+        .unwrap();
+    let _: () = c
+        .lpush("celery", fixture("messages/add.json"))
+        .await
+        .unwrap();
+
+    let first = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.message.id, "00000000-0000-4000-8000-000000000001");
+    let second = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.message.id, "00000000-0000-4000-8000-000000000005");
+    assert_eq!(second.queue, "celery", "priority suffix must be stripped");
+}
+
+#[tokio::test]
+async fn receive_times_out_with_none() {
+    let (_g, broker, _c) = setup().await;
+    let t = Instant::now();
+    let r = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(r.is_none());
+    assert!(t.elapsed() >= Duration::from_millis(900));
+}
+
+#[tokio::test]
+async fn poison_message_is_dropped_not_looped() {
+    let (_g, broker, mut c) = setup().await;
+    let _: () = c.lpush("celery", "not json").await.unwrap();
+    let r = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(r.is_none());
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
+    assert_eq!(c.zcard::<_, usize>("unacked_index").await.unwrap(), 0);
+    assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn unparseable_envelope_with_tag_is_acked() {
+    let (_g, broker, mut c) = setup().await;
+    // Valid JSON with a delivery tag, but protocol v1 (no `task` header): recorded, then acked.
+    let bad = r#"{"body": "e30=", "content-type": "application/json", "content-encoding": "utf-8", "headers": {"id": "bad-1"}, "properties": {"delivery_tag": "t-bad", "body_encoding": "base64", "delivery_info": {"exchange": "", "routing_key": "celery"}}}"#;
+    let _: () = c.lpush("celery", bad).await.unwrap();
+    let r = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(r.is_none());
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
+    assert_eq!(c.zcard::<_, usize>("unacked_index").await.unwrap(), 0);
+    assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn round_robin_across_queues() {
+    let (_g, broker, mut c) = setup().await;
+    let add = fixture("messages/add.json");
+    for q in ["a", "a", "b"] {
+        let _: () = c.lpush(q, &add).await.unwrap();
+    }
+    let queues = qs(&["a", "b"]);
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let d = broker
+            .receive(&queues, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        got.push(d.queue);
+    }
+    // After consuming from `a`, kombu moves `a` to the end of the cycle, so `b` goes next.
+    assert_eq!(got, qs(&["a", "b", "a"]));
+}
+
+#[tokio::test]
+async fn reconnects_after_client_kill() {
+    let (_g, broker, mut c) = setup().await;
+    let add = fixture("messages/add.json");
+    let queues = qs(&["celery"]);
+    let _: () = c.lpush("celery", &add).await.unwrap();
+    let d = broker
+        .receive(&queues, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    broker.ack(&d.tag).await.unwrap();
+
+    let mut killer = raw_conn().await;
+    let _: () = redis::cmd("CLIENT")
+        .arg("KILL")
+        .arg("TYPE")
+        .arg("normal")
+        .query_async(&mut killer)
+        .await
+        .unwrap();
+    drop(c);
+
+    // The kill also dropped `c`; push from a fresh connection.
+    let mut c2 = raw_conn().await;
+    let _: () = c2.lpush("celery", &add).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match broker.receive(&queues, Duration::from_secs(1)).await {
+            Ok(Some(d)) => {
+                assert_eq!(d.message.id, "00000000-0000-4000-8000-000000000001");
+                broker.ack(&d.tag).await.unwrap();
+                break;
+            }
+            Ok(None) | Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            other => panic!("no message after reconnect: {other:?}"),
+        }
+    }
+    assert_eq!(c2.hlen::<_, usize>("unacked").await.unwrap(), 0);
+}
