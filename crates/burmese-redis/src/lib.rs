@@ -27,7 +27,9 @@ pub struct RedisConfig {
     pub sep: String,
     /// Celery `result_expires`; `None` stores results without a TTL.
     pub result_expires: Option<Duration>,
-    /// TTL of Burmese's own task records.
+    /// TTL of Burmese's own task records. The worker sets it to `result_expires`
+    /// (or keeps this 1-day default when results never expire): the records sit
+    /// in the broker's Redis, so they must not outlive what Celery users size for.
     pub record_expires: Duration,
     /// Response timeout of every command but `BRPOP` (kombu `socket_timeout`,
     /// Celery `redis_socket_timeout` for the result backend). `None` waits forever.
@@ -52,7 +54,7 @@ impl Default for RedisConfig {
             priority_steps: vec![0, 3, 6, 9],
             sep: "\x06\x16".into(),
             result_expires: Some(Duration::from_secs(86400)),
-            record_expires: Duration::from_secs(7 * 24 * 3600),
+            record_expires: Duration::from_secs(86400),
             socket_timeout: Some(DEFAULT_SOCKET_TIMEOUT),
             socket_connect_timeout: Some(DEFAULT_SOCKET_CONNECT_TIMEOUT),
         }

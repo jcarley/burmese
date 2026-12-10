@@ -268,8 +268,8 @@ async fn state_store_roundtrip_and_ttl() {
     assert_eq!(r.args_repr.as_deref(), Some("(2, 3)"));
 
     let ttl: i64 = c.ttl("burmese:task:a").await.unwrap();
-    let week = 7 * 24 * 3600;
-    assert!((week - 100..=week).contains(&ttl), "ttl {ttl}");
+    let day = 24 * 3600;
+    assert!((day - 100..=day).contains(&ttl), "ttl {ttl}");
     let score: Option<f64> = c.zscore("burmese:tasks", "a").await.unwrap();
     assert!(score.is_some());
 

@@ -87,7 +87,7 @@ fn default_config_matches_kombu() {
     assert_eq!(c.priority_steps, vec![0, 3, 6, 9]);
     assert_eq!(c.sep, "\x06\x16");
     assert_eq!(c.result_expires, Some(Duration::from_secs(86400)));
-    assert_eq!(c.record_expires, Duration::from_secs(7 * 24 * 3600));
+    assert_eq!(c.record_expires, Duration::from_secs(86400));
 }
 
 #[test]

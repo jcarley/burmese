@@ -44,6 +44,8 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_RESTORE_DEADLINE: Duration = Duration::from_secs(30);
 /// Length of the `argsrepr`/`kwargsrepr`/result reprs we generate.
 const REPR_MAX_CHARS: usize = 200;
+/// Length of the traceback kept in a task record (the stored result keeps it whole).
+const TRACEBACK_MAX_CHARS: usize = 8192;
 
 struct Inner {
     broker: Arc<dyn Broker>,
@@ -376,7 +378,7 @@ impl Inner {
                 ResultMeta::failure(msg.id.clone(), exc(), o.traceback.clone(), Utc::now()),
                 TaskEvent {
                     exception: Some(exc()),
-                    traceback: o.traceback.clone(),
+                    traceback: o.traceback.as_deref().map(record_traceback),
                     ..event(msg, TaskEventKind::Failed)
                 },
             ),
@@ -384,7 +386,7 @@ impl Inner {
                 ResultMeta::retry(msg.id.clone(), exc(), o.traceback.clone()),
                 TaskEvent {
                     exception: Some(exc()),
-                    traceback: o.traceback.clone(),
+                    traceback: o.traceback.as_deref().map(record_traceback),
                     // The failing attempt's count; the store makes it n + 1 (R14).
                     retries: Some(msg.retries),
                     ..event(msg, TaskEventKind::Retried)
@@ -520,6 +522,16 @@ fn to_instant(t: DateTime<Utc>, now_wall: DateTime<Utc>, now: Instant) -> Instan
 
 fn truncated_json(v: &Value) -> String {
     v.to_string().chars().take(REPR_MAX_CHARS).collect()
+}
+
+/// The end of `tb`, where the exception is, cut to [`TRACEBACK_MAX_CHARS`].
+fn record_traceback(tb: &str) -> String {
+    let skip = tb.chars().count().saturating_sub(TRACEBACK_MAX_CHARS);
+    if skip == 0 {
+        return tb.to_string();
+    }
+    let start = tb.char_indices().nth(skip).map_or(0, |(i, _)| i);
+    format!("…{}", &tb[start..])
 }
 
 /// `argsrepr` when the message has none: the args as JSON, cut to 200 chars.
@@ -1329,6 +1341,15 @@ mod tests {
     fn parsed(id: &str) -> TaskMessage {
         let raw = message(id, "t.retry", json!([]), Msg::default());
         burmese_core::protocol::parse_envelope(&raw).unwrap().1
+    }
+
+    #[test]
+    fn record_traceback_keeps_the_end() {
+        assert_eq!(record_traceback("short"), "short");
+        let long = format!("é{}ValueError: boom", "x".repeat(TRACEBACK_MAX_CHARS));
+        let kept = record_traceback(&long);
+        assert!(kept.starts_with('…') && kept.ends_with("ValueError: boom"));
+        assert_eq!(kept.chars().count(), TRACEBACK_MAX_CHARS + 1);
     }
 
     #[test]

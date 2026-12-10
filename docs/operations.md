@@ -47,7 +47,9 @@ supervisor.
 | `worker_concurrency`, `-c` | Total concurrent tasks (processes × threads). |
 | `worker_max_tasks_per_child`, `worker_max_memory_per_child` | A worker over either is drained (finishes its tasks) and re-forked. |
 | `worker_hijack_root_logger`, `worker_log_format`, `worker_task_log_format` | Task logging at `-l` level, below. |
-| `result_expires` | TTL of stored results. |
+| `result_expires` | TTL of stored results, and of Burmese's own task records (`burmese:task:<id>`, kept in the broker's Redis; 1 day when results never expire). Records keep the last 8 KB of a traceback. |
+| `acks_late`, `reject_on_worker_lost`, `time_limit`, `soft_time_limit`, `rate_limit` (config, `task_annotations` or `@app.task(...)`) | **Ignored for now**, with a startup warning naming the tasks: tasks are acked early and never time-limited or rate-limited. |
+| Celery signals (`task_prerun`, `task_failure`, `worker_process_init`, ...) | **Not sent yet**; a startup warning names the signals the app has receivers for. |
 
 ### Redis timeouts
 

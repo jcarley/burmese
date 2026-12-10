@@ -106,6 +106,9 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
         // Present but None/0: results are stored without a TTL, as in Celery.
         cfg.redis.result_expires = secs(opt(config, "result_expires")?);
     }
+    if let Some(ttl) = cfg.redis.result_expires {
+        cfg.redis.record_expires = ttl;
+    }
     cfg.max_memory_per_child_kib = opt::<u64>(config, "max_memory_per_child")?.filter(|&k| k > 0);
     cfg.max_tasks_per_child = opt::<u64>(config, "max_tasks_per_child")?.filter(|&n| n > 0);
     if let Some(retry) = opt::<bool>(config, "connection_retry_on_startup")? {
