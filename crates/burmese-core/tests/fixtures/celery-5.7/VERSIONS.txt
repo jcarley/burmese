@@ -1,0 +1,6 @@
+billiard==4.3.2
+celery==5.7.0
+django==6.1.4
+kombu==5.7.0
+redis==8.2.0
+vine==5.1.0

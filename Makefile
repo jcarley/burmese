@@ -2,7 +2,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down status stop cleanup dev test test-rust test-python lint
+.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -39,3 +39,9 @@ stop: ## Stop services without removing containers
 
 cleanup: ## Remove containers, networks, volumes and orphans
 	@$(COMPOSE) down --volumes --remove-orphans
+
+FIXTURES_DIR := crates/burmese-core/tests/fixtures
+
+fixtures: ## Capture golden wire fixtures from real Celery 5.3 and 5.7 (needs `make up`)
+	./tests/capture_all.sh 5.3 'celery[redis]==5.3.6 kombu<5.4 billiard<4.3' $(FIXTURES_DIR)
+	./tests/capture_all.sh 5.7 'celery[redis]>=5.7,<5.8' $(FIXTURES_DIR)

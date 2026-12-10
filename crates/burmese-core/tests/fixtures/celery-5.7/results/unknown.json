@@ -1,0 +1,1 @@
+{"status": "FAILURE", "result": {"exc_type": "NotRegistered", "exc_message": ["nope.missing"], "exc_module": "celery.exceptions"}, "traceback": null, "children": [], "date_done": "2026-12-09T20:01:31.820952-06:00", "task_id": "00000000-0000-4000-8000-000000000009"}

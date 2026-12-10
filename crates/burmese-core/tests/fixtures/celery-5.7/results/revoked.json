@@ -1,0 +1,1 @@
+{"status": "REVOKED", "result": {"exc_type": "TaskRevokedError", "exc_message": ["expired"], "exc_module": "celery.exceptions"}, "traceback": null, "children": [], "date_done": "2026-12-09T20:01:25.740990-06:00", "task_id": "00000000-0000-4000-8000-000000000008"}
