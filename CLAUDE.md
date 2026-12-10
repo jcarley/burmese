@@ -42,6 +42,9 @@ make test                            # test-rust + test-python
 make test-rust                       # cargo test --workspace (exports BURMESE_PY=.venv/bin/python)
 make test-python                     # uv run pytest tests
 make lint                            # cargo fmt --check + clippy -D warnings
+make test-matrix                     # make test on Celery 5.3.6 and 5.7 (needs make up)
+make test-linux                      # full Rust + Python suites in the tests/linux container (needs make up)
+make test-linux-memory               # PSS vs Celery in the Linux container
 make test-matrix                     # make test on Celery 5.3.6 (.matrix-venv-5.3) and latest 5.7 (.venv)
 make test-linux-memory               # Linux container (2 CPUs, 2 GiB): PSS memory test, Burmese vs Celery
 make fixtures                        # recapture golden wire fixtures from real Celery 5.3 and 5.7

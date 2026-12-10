@@ -1,0 +1,114 @@
+# Running Burmese in production
+
+Operational notes for `burmese -A proj worker`. Where Burmese differs from
+`celery worker`, it says so.
+
+## Requirements
+
+- **Redis 6.0 or newer.** Burmese sends `BRPOP` with a fractional timeout,
+  which Redis 5 rejects. Redis is both the broker and the result backend;
+  `redis://` and `rediss://` URLs are supported, sentinel and Unix sockets are
+  not.
+- Python 3.10+, Celery 5.3+ (tested with 5.3.6 and 5.7), Linux or macOS.
+
+## Processes
+
+`burmese worker` loads your app once to read its configuration, then re-execs
+(same PID) into `python -m burmese._supervise`, the Rust supervisor, which
+imports nothing but Burmese's extension. The supervisor starts a **zygote**
+that loads the app, `gc.freeze()`s it and forks the worker processes
+(`--processes`, each running `--threads` tasks at once). Only the zygote and
+the workers hold the app; the supervisor stays small.
+
+### Running as PID 1 (containers)
+
+Run under an init: `docker run --init`, `tini`, or `dumb-init`. If the zygote
+dies, its workers are re-parented to PID 1; without an init that reaps them,
+they stay zombies. Burmese deliberately doesn't reap arbitrary children itself
+(a `waitpid(-1)` loop would steal exit statuses from the supervisor's own
+child handling).
+
+Signals work as in Celery: the first SIGTERM/SIGINT is a warm shutdown
+(stop consuming, give ETA-held messages back, wait for running tasks), a
+second one is cold (kill the workers; their tasks fail with
+`WorkerLostError`). Children ignore SIGINT/SIGTERM, so a group-wide signal
+(`tini -g`, systemd `KillMode=control-group`, Ctrl-C) is handled once, by the
+supervisor.
+
+## Configuration read from `app.conf`
+
+| Celery setting | Burmese |
+| --- | --- |
+| `broker_url`, `result_backend` | Redis only; anything else fails at startup. No `result_backend`: results aren't stored (Celery's `DisabledBackend`). |
+| `task_queues`, `task_default_queue`, `-Q` | Without `-Q`, every queue in `task_queues` (else `task_default_queue`), as Celery does. |
+| `broker_transport_options` | `visibility_timeout`, `priority_steps`, `sep`, `socket_timeout`, `socket_connect_timeout` are used. Connection tuning (`retry_on_timeout`, `socket_keepalive`, `health_check_interval`, `max_connections`, ...) is ignored. Options that change key names or delivery (`global_keyprefix`, `unacked_key`, `unacked_index_key`, `unacked_mutex_key`, a non-default `queue_order_strategy`, `ack_emulation`, `body_encoding`) and unknown keys **fail at startup**. |
+| `redis_socket_timeout`, `redis_socket_connect_timeout` | Result-backend timeouts (Celery's defaults: 120 s, none). |
+| `broker_connection_retry_on_startup`, `broker_connection_max_retries` | Startup waits for Redis with kombu's 2 s, 4 s, ... 30 s intervals (default 100 retries; `0`/`None`: forever). Disable to fail at once. |
+| `worker_concurrency`, `-c` | Total concurrent tasks (processes × threads). |
+| `worker_max_tasks_per_child`, `worker_max_memory_per_child` | A worker over either is drained (finishes its tasks) and re-forked. |
+| `worker_hijack_root_logger`, `worker_log_format`, `worker_task_log_format` | Task logging at `-l` level, below. |
+| `result_expires` | TTL of stored results. |
+
+### Redis timeouts
+
+Every Redis command except the blocking `BRPOP` has a response timeout:
+`broker_transport_options["socket_timeout"]` (default **10 s**) for the broker
+and Burmese's task records, `redis_socket_timeout` for the result backend.
+Connection attempts time out after `socket_connect_timeout` (default **5 s**).
+These cover ordinary stalls (a `BGSAVE` fork, a failover, a slow TLS link);
+redis-rs's own 0.5 s default would lose messages on them. `BRPOP` has no
+response timeout; a reply later than its timeout + 10 s means a dead link and
+the connection is rebuilt.
+
+## Memory limit
+
+A worker whose peak RSS (`ru_maxrss`, as Celery measures it) exceeds the limit
+after a task is drained and re-forked. The limit is
+`worker_max_memory_per_child` (KiB) if set, used as given. Otherwise, inside a
+cgroup v2 memory limit, it is derived:
+`(0.8 × memory.max − supervisor RSS) / processes`. The cgroup is found from
+`/proc/self/cgroup` (so the limit is seen with `--cgroupns=host`, under
+systemd, and in runtimes that don't namespace cgroups); the tightest limit on
+it or an ancestor counts. Set `BURMESE_CGROUP_ROOT` if cgroup v2 isn't
+mounted at `/sys/fs/cgroup` (hybrid hosts: `/sys/fs/cgroup/unified`).
+
+A forked worker's `ru_maxrss` includes the app it was forked with from its
+first moment. If the derived limit isn't above that baseline (the zygote's or
+a worker's RSS at start), every task would re-fork its worker, so the derived
+limit is **turned off** with a warning, and the banner says so. Give the
+container more memory, run fewer `--processes`, or set
+`worker_max_memory_per_child` to force a limit.
+
+## Delivery semantics worth knowing
+
+- **Non-JSON and compressed messages are acked and dropped**, as Celery does
+  with a message it can't decode. Burmese accepts only the JSON serializer
+  without compression. In a mixed fleet where Celery workers accept pickle (or
+  compressed messages), Burmese workers will consume and drop those messages:
+  route them to queues only Celery consumes.
+- **ETA/countdown messages are held in memory, unacked**, until due (as in
+  Celery). A message held longer than `visibility_timeout` (default 1 h) is
+  restored by the visibility sweep and can run twice; keep ETAs shorter than
+  the visibility timeout or raise it. Warm shutdown gives held messages back
+  (within 30 s in all); what it can't is left for the sweep.
+- Early ack, as Celery's default: a message is acked when it is handed to a
+  worker thread, so a task whose worker dies is not redelivered; it fails with
+  `WorkerLostError`.
+
+## Task logging
+
+With `-l LEVEL` (default `info`), workers log at that level to stderr in
+Celery's formats, so `get_task_logger(__name__).info(...)` in a task shows as
+it does under `celery worker -l info`; the supervisor forwards child output to
+its own log (lines over 64 KiB are split). This happens only when
+`worker_hijack_root_logger` is true (the default) and the app hasn't
+configured the root logger itself (e.g. through Django's `LOGGING`).
+
+## Startup and failures
+
+- A worker process that doesn't come up within 60 s (fork) or 180 s (spawn)
+  is killed and relaunched.
+- A worker that exits without completing any task is relaunched with growing
+  backoff (up to 10 s), so a crash right after fork doesn't loop hot.
+- If the zygote dies, a new one is started and the workers are re-forked from
+  it.
