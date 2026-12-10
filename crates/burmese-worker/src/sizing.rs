@@ -2,7 +2,7 @@
 //!
 //! `-c` keeps Celery's meaning (total concurrent tasks). Processes default to
 //! the cgroup v2 CPU limit, threads to `ceil(c / processes)` (8 without `-c`).
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Production cgroup v2 mount point.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -80,10 +80,57 @@ pub fn memory_limit_kib(
     Some(budget_kib.saturating_sub(supervisor_rss_kib) / processes.max(1) as u64)
 }
 
-/// The container's CPU limit from the production cgroup root (Linux only).
+/// This process's cgroup v2 path, relative to the cgroup2 mount, from the
+/// contents of `/proc/self/cgroup` (its `0::/path` line; v1 lines are ignored).
+pub fn own_cgroup(proc_self_cgroup: &str) -> Option<PathBuf> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(|p| PathBuf::from(p.trim().trim_start_matches('/')))
+}
+
+/// The tightest limit `read` finds in our own cgroup or any ancestor up to the
+/// mount `root`. Outside a cgroup namespace (`--cgroupns=host`, systemd
+/// services, some ECS/k8s runtimes) the limit sits in our own cgroup, not at
+/// the root; a limit on any ancestor applies too.
+fn nearest_limit<T: PartialOrd>(
+    root: &Path,
+    proc_self_cgroup: &str,
+    read: impl Fn(&Path) -> Option<T>,
+) -> Option<T> {
+    let own = root.join(own_cgroup(proc_self_cgroup).unwrap_or_default());
+    let mut best: Option<T> = None;
+    for dir in own.ancestors() {
+        if let Some(v) = read(dir)
+            && best.as_ref().is_none_or(|b| v < *b)
+        {
+            best = Some(v);
+        }
+        if dir == root {
+            break;
+        }
+    }
+    best
+}
+
+/// The CPU limit of our cgroup (see [`nearest_limit`]).
+pub fn resolve_cpu_limit(root: &Path, proc_self_cgroup: &str) -> Option<f64> {
+    nearest_limit(root, proc_self_cgroup, cgroup_cpu_limit)
+}
+
+/// The memory limit of our cgroup in bytes (see [`nearest_limit`]).
+pub fn resolve_memory_max(root: &Path, proc_self_cgroup: &str) -> Option<u64> {
+    nearest_limit(root, proc_self_cgroup, cgroup_memory_max)
+}
+
+fn proc_self_cgroup() -> String {
+    std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()
+}
+
+/// The container's CPU limit (Linux only).
 pub fn system_cpu_limit() -> Option<f64> {
     if cfg!(target_os = "linux") {
-        cgroup_cpu_limit(Path::new(CGROUP_ROOT))
+        resolve_cpu_limit(Path::new(CGROUP_ROOT), &proc_self_cgroup())
     } else {
         None
     }
@@ -92,7 +139,7 @@ pub fn system_cpu_limit() -> Option<f64> {
 /// The container's memory limit in bytes (Linux only).
 pub fn system_memory_max() -> Option<u64> {
     if cfg!(target_os = "linux") {
-        cgroup_memory_max(Path::new(CGROUP_ROOT))
+        resolve_memory_max(Path::new(CGROUP_ROOT), &proc_self_cgroup())
     } else {
         None
     }
@@ -247,6 +294,63 @@ mod tests {
         assert_eq!(cgroup_memory_max(&d.0), None);
         d.write("cpu.max", "100000 0");
         assert_eq!(cgroup_cpu_limit(&d.0), None);
+    }
+
+    #[test]
+    fn own_cgroup_from_proc_self_cgroup() {
+        assert_eq!(
+            own_cgroup("0::/system.slice/docker-abc.scope\n"),
+            Some(PathBuf::from("system.slice/docker-abc.scope"))
+        );
+        assert_eq!(own_cgroup("0::/\n"), Some(PathBuf::new()));
+        // cgroup v1 lines (and hybrid hierarchies' v1 lines) are ignored.
+        let hybrid = "12:memory:/docker/abc\n11:cpu,cpuacct:/docker/abc\n0::/user.slice\n";
+        assert_eq!(own_cgroup(hybrid), Some(PathBuf::from("user.slice")));
+        assert_eq!(own_cgroup("12:memory:/docker/abc\n"), None);
+        assert_eq!(own_cgroup(""), None);
+    }
+
+    #[test]
+    fn limits_from_own_cgroup_not_the_mount_root() {
+        // --cgroupns=host / systemd: the root has no limit files, ours does.
+        let d = TmpDir::new("own");
+        let own = d.0.join("system.slice/app.service");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("memory.max"), "536870912\n").unwrap();
+        std::fs::write(own.join("cpu.max"), "150000 100000\n").unwrap();
+        let proc = "0::/system.slice/app.service\n";
+        assert_eq!(resolve_memory_max(&d.0, proc), Some(512 << 20));
+        assert_eq!(resolve_cpu_limit(&d.0, proc), Some(1.5));
+    }
+
+    #[test]
+    fn limits_from_the_nearest_limited_ancestor() {
+        let d = TmpDir::new("ancestor");
+        let parent = d.0.join("kubepods/pod1");
+        let own = parent.join("ctr");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("memory.max"), "max\n").unwrap();
+        std::fs::write(parent.join("memory.max"), "1073741824\n").unwrap();
+        std::fs::write(parent.join("cpu.max"), "200000 100000\n").unwrap();
+        let proc = "0::/kubepods/pod1/ctr\n";
+        assert_eq!(resolve_memory_max(&d.0, proc), Some(1 << 30));
+        assert_eq!(resolve_cpu_limit(&d.0, proc), Some(2.0));
+        // A tighter limit further up wins (the kernel enforces every level).
+        std::fs::write(d.0.join("kubepods/memory.max"), "268435456\n").unwrap();
+        assert_eq!(resolve_memory_max(&d.0, proc), Some(256 << 20));
+    }
+
+    #[test]
+    fn limits_at_the_namespace_root_or_unknown_cgroup() {
+        let d = TmpDir::new("nsroot");
+        d.write("memory.max", "268435456\n");
+        // cgroupns=private: we're at "/", which is the mount root.
+        assert_eq!(resolve_memory_max(&d.0, "0::/\n"), Some(256 << 20));
+        // Our path isn't under this mount (a test tree): fall back to its root.
+        assert_eq!(resolve_memory_max(&d.0, "0::/not/here\n"), Some(256 << 20));
+        // No /proc/self/cgroup (or v1 only): the mount root.
+        assert_eq!(resolve_memory_max(&d.0, ""), Some(256 << 20));
+        assert_eq!(resolve_cpu_limit(&d.0, ""), None);
     }
 
     #[test]

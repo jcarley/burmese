@@ -14,4 +14,7 @@ pub use pool::{
     Executor, ExitStatus, Job, Outcome, OutcomeState, PoolError, ProcessPool, Slot, WorkerInfo,
 };
 pub use run::run;
-pub use sizing::{Sizing, cgroup_cpu_limit, cgroup_memory_max, memory_limit_kib, resolve_sizing};
+pub use sizing::{
+    Sizing, cgroup_cpu_limit, cgroup_memory_max, memory_limit_kib, resolve_cpu_limit,
+    resolve_memory_max, resolve_sizing,
+};
