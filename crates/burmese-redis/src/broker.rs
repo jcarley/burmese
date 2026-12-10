@@ -351,6 +351,42 @@ impl Broker for RedisBroker {
         Ok(())
     }
 
+    /// Like [`Broker::restore`] for each tag, over one transaction connection
+    /// (replaced after a tag fails or takes longer than `per_tag`, since its
+    /// `WATCH` state is then unknown).
+    async fn restore_many(
+        &self,
+        tags: &[DeliveryTag],
+        per_tag: Duration,
+    ) -> Vec<Result<(), BrokerError>> {
+        let mut out = Vec::with_capacity(tags.len());
+        let mut tx: Option<MultiplexedConnection> = None;
+        for tag in tags {
+            let one = async {
+                let conn = match &mut tx {
+                    Some(conn) => conn,
+                    None => tx.insert(self.transaction_conn().await?),
+                };
+                restore::restore_by_tag(conn, &tag.0, &self.cfg, None)
+                    .await
+                    .map(|_| ())
+                    .map_err(restore_err)
+            };
+            let r = match tokio::time::timeout(per_tag, one).await {
+                Ok(r) => r,
+                Err(_) => Err(BrokerError::Message(format!(
+                    "restoring {} timed out after {per_tag:?}",
+                    tag.0
+                ))),
+            };
+            if r.is_err() {
+                tx = None;
+            }
+            out.push(r);
+        }
+        out
+    }
+
     /// kombu `QoS.restore_visible(num=10)`. Returns the number of messages pushed
     /// back; `Ok(0)` without touching anything when another worker holds the mutex.
     async fn restore_visible(&self) -> Result<usize, BrokerError> {

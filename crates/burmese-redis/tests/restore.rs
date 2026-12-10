@@ -199,6 +199,49 @@ async fn restore_preserves_priority_list() {
     assert_eq!(q, vec![with_redelivered(&pri)]);
 }
 
+async fn connections_received(c: &mut redis::aio::MultiplexedConnection) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("stats")
+        .query_async(c)
+        .await
+        .unwrap();
+    info.lines()
+        .find_map(|l| l.strip_prefix("total_connections_received:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Warm shutdown gives back every ETA-held message over one connection.
+#[tokio::test]
+async fn restore_many_reuses_one_connection() {
+    let (_g, broker, mut c) = setup().await;
+    let mut tags = Vec::new();
+    for i in 0..3 {
+        let mut msg: Value = serde_json::from_str(&fixture("messages/add.json")).unwrap();
+        msg["properties"]["delivery_tag"] = format!("tag-{i}").into();
+        tags.push(receive_one(&broker, &mut c, "celery", &msg.to_string()).await);
+    }
+    // What opening one connection costs on this server's counter (a client
+    // may count more than once, e.g. localhost resolving to ::1 and 127.0.0.1).
+    let unknown = DeliveryTag("never-received".into());
+    let c0 = connections_received(&mut c).await;
+    broker.restore(&unknown).await.unwrap();
+    let one = connections_received(&mut c).await - c0;
+    assert!(one >= 1);
+
+    tags.push(unknown);
+    let before = connections_received(&mut c).await;
+    let results = broker.restore_many(&tags, Duration::from_secs(5)).await;
+    let after = connections_received(&mut c).await;
+    assert_eq!(results.len(), 4);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(after - before, one, "one connection for all restores");
+    assert_eq!(list(&mut c, "celery").await.len(), 3);
+    assert_unacked_gone(&mut c).await;
+}
+
 #[tokio::test]
 async fn restore_tag_now() {
     let (_g, broker, mut c) = setup().await;

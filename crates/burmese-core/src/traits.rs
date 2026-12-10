@@ -46,6 +46,22 @@ pub trait Broker: Send + Sync {
     async fn ack(&self, tag: &DeliveryTag) -> Result<(), BrokerError>;
     /// Push back now (warm shutdown) with redelivered=true.
     async fn restore(&self, tag: &DeliveryTag) -> Result<(), BrokerError>;
+    /// [`Broker::restore`] each of `tags` (warm shutdown's ETA-held messages),
+    /// one result per tag, in order. Implementations should reuse one
+    /// connection and give up on a tag after `per_tag`; this default restores
+    /// one by one without that bound (callers bound the whole call).
+    async fn restore_many(
+        &self,
+        tags: &[DeliveryTag],
+        per_tag: Duration,
+    ) -> Vec<Result<(), BrokerError>> {
+        let _ = per_tag;
+        let mut out = Vec::with_capacity(tags.len());
+        for tag in tags {
+            out.push(self.restore(tag).await);
+        }
+        out
+    }
     /// Visibility-timeout sweep; returns number restored.
     async fn restore_visible(&self) -> Result<usize, BrokerError>;
 }

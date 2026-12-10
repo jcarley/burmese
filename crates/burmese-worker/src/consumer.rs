@@ -40,6 +40,8 @@ const RECEIVE_TIMEOUT: Duration = Duration::from_secs(1);
 const ERROR_BACKOFF: Duration = Duration::from_secs(1);
 /// Bound on each shutdown `restore`, which retries without a cap under contention.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on all of warm shutdown's restores of ETA-held messages together.
+const SHUTDOWN_RESTORE_DEADLINE: Duration = Duration::from_secs(30);
 /// Length of the `argsrepr`/`kwargsrepr`/result reprs we generate.
 const REPR_MAX_CHARS: usize = 200;
 
@@ -235,8 +237,9 @@ impl Inner {
 
         // Shutdown: stop acquiring, give back ETA-held messages, drain running jobs.
         drop(idle_slot);
-        for held in held.into_values() {
-            self.restore(&held.delivery.tag).await;
+        let held: Vec<DeliveryTag> = held.into_values().map(|h| h.delivery.tag).collect();
+        if !held.is_empty() {
+            self.restore_held(&held).await;
         }
         if !jobs.is_empty() {
             tracing::info!("waiting for {} running task(s) to finish", jobs.len());
@@ -419,6 +422,30 @@ impl Inner {
             Err(_) => tracing::error!(
                 "restoring {} timed out; the visibility sweep will redeliver it",
                 tag.0
+            ),
+        }
+    }
+
+    /// Gives back ETA-held messages at warm shutdown: one connection, each
+    /// restore bounded, and all of them within [`SHUTDOWN_RESTORE_DEADLINE`].
+    /// What isn't restored stays unacked for the visibility sweep.
+    async fn restore_held(&self, tags: &[DeliveryTag]) {
+        let restores = self.broker.restore_many(tags, RESTORE_TIMEOUT);
+        match tokio::time::timeout(SHUTDOWN_RESTORE_DEADLINE, restores).await {
+            Ok(results) => {
+                for (tag, r) in tags.iter().zip(results) {
+                    if let Err(e) = r {
+                        tracing::error!(
+                            "restoring {} failed: {e}; the visibility sweep will redeliver it",
+                            tag.0
+                        );
+                    }
+                }
+            }
+            Err(_) => tracing::error!(
+                "restoring {} ETA-held message(s) did not finish within \
+                 {SHUTDOWN_RESTORE_DEADLINE:?}; the visibility sweep will redeliver the rest",
+                tags.len()
             ),
         }
     }
@@ -1048,6 +1075,73 @@ mod tests {
                 "sweep failed".into(),
             ))
         }
+    }
+
+    /// A broker whose restores never finish (a wedged Redis at shutdown).
+    struct HangingRestoreBroker(MemoryBroker);
+
+    #[async_trait::async_trait]
+    impl Broker for HangingRestoreBroker {
+        async fn receive(
+            &self,
+            queues: &[String],
+            timeout: Duration,
+        ) -> Result<Option<Delivery>, burmese_core::traits::BrokerError> {
+            self.0.receive(queues, timeout).await
+        }
+        async fn ack(&self, tag: &DeliveryTag) -> Result<(), burmese_core::traits::BrokerError> {
+            self.0.ack(tag).await
+        }
+        async fn restore(&self, _: &DeliveryTag) -> Result<(), burmese_core::traits::BrokerError> {
+            std::future::pending().await
+        }
+        async fn restore_visible(&self) -> Result<usize, burmese_core::traits::BrokerError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_restores_are_bounded_overall() {
+        let broker = Arc::new(HangingRestoreBroker(MemoryBroker::new()));
+        let m = || Msg {
+            eta: Some(Utc::now() + chrono::Duration::hours(1)),
+            ..Msg::default()
+        };
+        for i in 0..10 {
+            broker.0.push(
+                "celery",
+                &message(&format!("h{i}"), "t.add", json!([1, 2]), m()),
+            );
+        }
+        let store = Arc::new(MemoryStateStore::new());
+        let consumer = Arc::new(Consumer::new(
+            broker.clone(),
+            Arc::new(MemoryBackend::new()),
+            store.clone(),
+            Arc::new(ArcExec(Arc::new(FakeExecutor::new(1, add_script())))),
+            &cfg(),
+        ));
+        let token = CancellationToken::new();
+        let c = consumer.clone();
+        let t = token.clone();
+        let handle = tokio::spawn(async move { c.run(t).await });
+        for _ in 0..1000 {
+            if broker.0.unacked_count() == 10 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(broker.0.unacked_count(), 10);
+        let stopped_at = Instant::now();
+        token.cancel();
+        handle.await.unwrap().unwrap();
+        // 10 hanging restores at 5 s each would take 50 s; the overall bound is 30 s.
+        let took = stopped_at.elapsed();
+        assert!(took >= SHUTDOWN_RESTORE_DEADLINE, "{took:?}");
+        assert!(
+            took < SHUTDOWN_RESTORE_DEADLINE + Duration::from_secs(5),
+            "{took:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
