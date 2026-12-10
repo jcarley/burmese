@@ -85,7 +85,7 @@ The user chose **B**, because the point of Burmese is that Rust does the work, a
   - `--threads 1` gives Celery-prefork-like behavior: one task per process, killable, no thread-safety concerns. This is the recommended setting for a separate worker serving a queue of heavy CPU tasks.
 - **Memory guard:**
   - Each worker process's RSS is sampled. A worker over its limit is *drained*: it gets no new jobs, finishes the ones in flight, exits, and the zygote forks a replacement.
-  - The limit is `worker_max_memory_per_child` (Celery key, KiB) if set. Otherwise, when cgroup v2 `memory.max` is set, it is `0.8 × memory.max / M` after subtracting the supervisor's and zygote's own usage.
+  - The limit is `worker_max_memory_per_child` (Celery key, KiB) if set. Otherwise, when cgroup v2 `memory.max` is set, it is `(0.8 × memory.max − supervisor RSS) / M`. Workers' peak RSS already includes the zygote pages they share, so the zygote isn't subtracted separately.
   - `worker_max_tasks_per_child` drains the same way.
 - **Killing:** a Python thread can't be killed. A soft time limit raises `SoftTimeLimitExceeded` in the task thread (async exception, delivered between bytecodes). A hard limit, or `revoke(terminate=True)`, kills the whole worker process. Its other in-flight tasks then fail with `WorkerLostError`, or are redelivered under `acks_late`. This is documented, and `--threads 1` avoids it.
 - **Fallback:** `--start-method spawn` starts workers fresh instead of forking. It's for fork-unsafe environments; macOS system frameworks can make fork unsafe.

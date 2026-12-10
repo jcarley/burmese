@@ -7,15 +7,15 @@
 **Architecture:**
 - **Rust core.** `burmese-core` holds the Celery protocol-v2 types, task states, result-meta encoding, and the `Broker` / `ResultBackend` / `TaskStateStore` traits.
 - **Redis.** `burmese-redis` is the only crate that touches Redis.
-- **Worker.** `burmese-worker` runs a tokio supervisor that consumes, holds ETA messages, acks, records and stores results. It dispatches to N Python child processes over a Unix-socket JSON-lines protocol.
-- **Python side.** The worker starts from the `burmese` Python package (`burmese -A proj worker`). The package imports the user's Celery app for config, then calls into Rust (`burmese._native.run_worker`) with the GIL released. Children import the same app and run the task functions with Celery's request context and Task hooks.
+- **Worker.** `burmese-worker` runs a tokio supervisor that consumes, holds ETA messages, acks, records and stores results. It dispatches jobs over a Unix-socket JSON-lines protocol to M Python worker processes, each running N threads. The workers are forked from a single-threaded, preloaded and `gc.freeze()`d **zygote** process, so the imported app is shared copy-on-write. A memory guard drains and re-forks workers that grow too large.
+- **Python side.** The worker starts from the `burmese` Python package (`burmese -A proj worker`). The package imports the user's Celery app for config, then calls into Rust (`burmese._native.run_worker`) with the GIL released. The zygote imports the same app once. Worker threads run the task functions with Celery's request context and Task hooks.
 
 **Tech Stack:**
-- Rust: edition 2024, tokio, tokio-util (`CancellationToken`), `redis` crate (tokio + connection-manager), serde/serde_json, base64, uuid, chrono, thiserror, async-trait, tracing.
+- Rust: edition 2024, tokio, tokio-util (`CancellationToken`), libc (`getrusage`), `redis` crate (tokio + connection-manager), serde/serde_json, base64, uuid, chrono, thiserror, async-trait, tracing.
 - Python bridge: pyo3 (abi3-py310) built with maturin; uv for the Python environment.
-- Python libraries: pytest, Django ≥5.0, Celery ≥5.3 (test app and fixtures).
+- Python libraries: pytest, psutil (memory measurement in tests), Django ≥5.0, Celery ≥5.3 (test app and fixtures).
 
-**Spec:** `docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md` (Iterations 0 and 1). Read it alongside this plan.
+**Spec:** `docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md` (Iterations 0 and 1, plus the **Execution model** section). Research behind the execution model: `docs/research/2026-12-09-execution-model-memory.md`.
 
 ## Global Constraints
 
@@ -25,18 +25,22 @@
 - kombu ack-emulation keys are `unacked` (hash), `unacked_index` (zset) and `unacked_mutex`. `visibility_timeout` default is 3600s, `unacked_mutex_expire` is 300s. Restored messages are `RPUSH`ed with `redelivered: true` set.
 - Results use `SETEX celery-task-meta-<id> <result_expires> <json>` then `PUBLISH celery-task-meta-<id> <json>`. `result_expires` defaults to 86400. A stored `SUCCESS` is never overwritten.
 - JSON exceptions are `{"exc_type", "exc_message": <args list>, "exc_module"}`. Special types use kombu's `{"__type__": ..., "__value__": ...}` encoding.
-- Ack is early (when the task is handed to a child), as in Celery's default. ETA-held messages stay in `unacked`.
+- Ack is early (when the task is handed to a worker thread), as in Celery's default. ETA-held messages stay in `unacked`.
 - Python ≥3.10, Django ≥5.0. Linux and macOS only.
 - Burmese-owned Redis keys use the prefix `burmese:` and must never collide with Celery/kombu keys.
+- **Execution model:** M processes × N threads, forked from a preloaded zygote. Never spawn one fresh interpreter per concurrency slot. The tokio supervisor never forks, and the zygote never starts threads.
+- **Sizing:** `-c` is the total number of concurrent tasks. `--processes` defaults to the cgroup v2 `cpu.max` limit, rounded up, else the CPU count. `--threads` defaults to `ceil(c / processes)`, or 8 when `-c` isn't given (then c = processes × 8). In-flight jobs never exceed c.
+- **Memory guard:** a worker whose peak RSS (`ru_maxrss`, as Celery measures it) exceeds the limit after a job is drained and re-forked. The limit is `worker_max_memory_per_child` (KiB) if set, else `(0.8 × memory.max − supervisor RSS) / processes` when cgroup v2 `memory.max` is set, else no limit. `worker_max_tasks_per_child` drains the same way.
 - Dev Python is pinned to 3.12 in `.python-version`, because Celery 5.3 doesn't support newer versions.
 
 ## Review Focus
 
 1. **A task returns a value JSON can't encode** (a `set`, a model instance). Expect `FAILURE` stored with `exc_type: "EncodeError"`, `exc_module: "kombu.exceptions"`, and the worker keeps running. Covered in Task 10.
-2. **A task writes to stdout/stderr or logs heavily.** This must not corrupt child IPC, which is why IPC uses a dedicated socket and not stdio. Covered in Task 10 and the Task 14 e2e.
-3. **A task kills its process** (`os._exit`, segfault, OOM). Expect `FAILURE` with `exc_type: "WorkerLostError"`, `exc_module: "billiard.exceptions"`; the child is replaced and later tasks run. Covered in Task 11.
-4. **Redis drops the connection or restarts** while the worker is idle. Expect the worker to reconnect and keep consuming, not exit. Covered in Task 7.
-5. **Non-ASCII and large arguments** (a 1 MB string, emoji, nested dicts, datetime/Decimal/UUID args). Expect them to round-trip unchanged into the task function. Covered in Tasks 4 and 10.
+2. **A task writes to stdout/stderr or logs heavily.** This must not corrupt worker IPC, which is why IPC uses a dedicated socket and not stdio. Covered in Task 11 and the Task 14 e2e.
+3. **A task kills its process** (`os._exit`, segfault, OOM). Expect `FAILURE` with `exc_type: "WorkerLostError"`, `exc_module: "billiard.exceptions"`; the worker process is re-forked and later tasks run. Every other task in flight on that process also gets `WorkerLostError`. Covered in Task 11.
+4. **Concurrent bound tasks in one process** (threads). Each must see its own `self.request` (id, retries), and `self.retry()` must republish the right task. Covered in Task 11.
+5. **Redis drops the connection or restarts** while the worker is idle. Expect the worker to reconnect and keep consuming, not exit. Covered in Task 7.
+6. **Non-ASCII and large arguments** (a 1 MB string, emoji, nested dicts, datetime/Decimal/UUID args). Expect them to round-trip unchanged into the task function. Covered in Tasks 4 and 10.
 
 ---
 
@@ -66,11 +70,11 @@ crates/burmese-py/src/
   convert.rs                       # PyAny <-> serde_json::Value, kombu special types (Task 10)
 python/burmese/
   __init__.py, __main__.py, cli.py (Task 13), _app.py (Task 10)
-  _child/__init__.py, __main__.py, runner.py (Task 10)
+  _child/__init__.py, __main__.py, runner.py (Task 10), zygote.py, worker.py (Task 11)
 testapps/django_app/
   manage.py, proj/{__init__,settings,celery,urls}.py, sampleapp/{__init__,tasks}.py
 tests/                              # pytest (integration + e2e)
-  conftest.py, workers.py, test_import.py, test_celery_baseline.py, test_child_runner.py,
+  conftest.py, workers.py, test_import.py, test_celery_baseline.py, test_child_runner.py, test_worker_procs.py,
   test_e2e_interop.py, capture_fixtures.py
 ```
 
@@ -112,7 +116,7 @@ def test_native_module_imports():
   - `pyproject.toml`:
     - build-backend maturin; `[tool.maturin] python-source = "python"`, `manifest-path = "crates/burmese-py/Cargo.toml"`, `module-name = "burmese._native"`.
     - `requires-python = ">=3.10"`.
-    - `[project.optional-dependencies]`: `django = ["django>=5.0"]`, `test = ["pytest", "celery[redis]>=5.3", "django>=5.0", "redis"]`.
+    - `[project.optional-dependencies]`: `django = ["django>=5.0"]`, `test = ["pytest", "psutil", "celery[redis]>=5.3", "django>=5.0", "redis"]`.
     - `[project.scripts] burmese = "burmese.cli:main"`. Leave `cli.py` as a stub that raises `SystemExit("not implemented")` until Task 13.
   - Add `.venv/` to `.gitignore`.
 - [ ] **Step 4: Run `make dev && make test`.** Expected: PASS, and `cargo build --workspace` is clean.
@@ -134,6 +138,8 @@ def test_native_module_imports():
   - `noisy()`: prints 10k lines to stdout and stderr, then returns `"quiet"`.
   - `die()`: `os._exit(1)`.
   - `unencodable()`: returns `{1, 2}`.
+  - `whoami(self, delay)` (`bind=True`): sleeps `delay` seconds, then returns `[self.request.id, self.request.retries]`.
+  - `hog(mb)`: appends a `bytearray(mb * 2**20)` to a module-level list (it is never freed), then returns `mb`.
   - `count_users()`: returns `User.objects.count()`, which touches the ORM (run `migrate` in the session fixture).
   - `hooked(x)`: `base=HookedTask`. `HookedTask` overrides `before_start`, `on_success`, `on_failure`, `on_retry` and `after_return`. Each hook does `RPUSH testapp:hooks:<task_id> <hook name>` on the test Redis (via `redis.Redis.from_url(settings.CELERY_BROKER_URL)`).
 - Settings: `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` both come from env `BURMESE_TEST_REDIS_URL`, default `redis://localhost:6379/15`.
@@ -517,11 +523,7 @@ pub(crate) fn queue_for_priority(queue: &str, pri: u8, cfg: &RedisConfig) -> Str
     8. If a hook raises, log it and leave the outcome alone.
     9. If Django is configured, call `django.db.close_old_connections()` before and after each job. Celery's Django fixup does this through `task_prerun`/`task_postrun`, which approach B doesn't run.
   - `exc_message` is `list(exc.args)`, made JSON-safe with `_native.dumps`, falling back to `[repr(a)]`.
-- Produces `python -m burmese._child --app SPEC --socket PATH`:
-  - Connects to the Unix socket and sends `{"type": "hello", "pid": int, "tasks": sorted(app.tasks)}`.
-  - Then loops: read a line, `_native.loads` → `{"type": "run", "job": {...}}`, `execute`, write `{"type": "done", "outcome": {...}}` encoded with `_native.dumps`.
-  - Newline-delimited UTF-8 JSON.
-  - It never reads or writes stdin/stdout for protocol traffic.
+- `execute` must be thread-safe. Celery's request stack and `_task_stack` are thread-local, so concurrent calls on different threads don't see each other's requests. Never stash per-job state on module globals.
 
 - [ ] **Step 1: Write failing tests** in `tests/test_child_runner.py`, calling `execute` in-process with `django_app`:
 
@@ -537,55 +539,112 @@ def test_hooks(django_app, redis_client): ...   # hooked → [before_start, on_s
 def test_unencodable_result(django_app): assert run("sampleapp.tasks.unencodable", [])["exception"]["exc_type"] == "EncodeError"
 def test_special_types_roundtrip(): v = {"dt": datetime(2026,1,2,3,4,5,tzinfo=UTC), "d": Decimal("1.50"), "u": UUID(int=1), "s": "ünïcødé 🐍" * 50000}; assert _native.loads(_native.dumps(v)) == v
 def test_loads_matches_types_fixture(): # body args of fixtures/celery-5.7/messages/types.json decode to the same Python values celery sent
-def test_child_process_protocol(django_app, tmp_path):  # start `python -m burmese._child` against a socket server in the test; expect hello with "sampleapp.tasks.add" in tasks; send run add; get done 5; send run noisy; get done "quiet"
+def test_concurrent_requests_isolated(django_app):  # run whoami(0.3) for two job ids on two threads at once; each outcome's result == [its own id, its retries]
 ```
 
   `run(name, args, retries=0)` is a test helper that builds the job dict with a fresh uuid.
 - [ ] **Step 2: Run `make dev && uv run pytest tests/test_child_runner.py`.** Expected: FAIL.
-- [ ] **Step 3: Implement** `convert.rs` + `loads`/`dumps`, `_app.py`, `runner.py`, `__main__.py`.
+- [ ] **Step 3: Implement** `convert.rs` + `loads`/`dumps`, `_app.py`, `runner.py`.
 - [ ] **Step 4: Run the tests.** Expected: PASS.
 - [ ] **Step 5: Commit:** `feat(py): child task runner with celery request context and hooks`.
 
-### Task 11: Worker child-process pool (`pool.rs`, `ipc.rs`)
+### Task 11: Zygote, worker processes and the process pool (`pool.rs`, `ipc.rs`, `sizing.rs`)
 
 **Files:**
-- Create: `crates/burmese-worker/src/{lib.rs,ipc.rs,pool.rs,config.rs}`, `crates/burmese-worker/tests/pool.rs`
+- Create: `python/burmese/_child/{__main__,zygote,worker}.py`, `crates/burmese-worker/src/{lib.rs,ipc.rs,pool.rs,config.rs,sizing.rs}`, `crates/burmese-worker/tests/pool.rs`, `tests/test_worker_procs.py`
 
 **Interfaces:**
-- Consumes: the child protocol from Task 10.
-- Produces:
+- Consumes: `load_app`, `execute`, `_native.loads`/`dumps` (Task 10).
+- **IPC protocol.** Newline-delimited UTF-8 JSON over one Unix socket that the supervisor listens on, encoded with `_native.dumps`. It never uses stdin or stdout, so task output can't corrupt it. Frames:
+  - zygote → supervisor: `{"type": "zygote_hello", "pid", "tasks": [...]}`, `{"type": "forked", "worker_id", "pid"}`, `{"type": "exited", "worker_id", "pid", "exitcode": int | None, "signal": int | None}`.
+  - supervisor → zygote: `{"type": "fork", "worker_id", "threads"}`.
+  - worker → supervisor: `{"type": "hello", "worker_id", "pid"}`, `{"type": "done", "outcome": {...}, "rss_kib": int}`.
+  - supervisor → worker: `{"type": "run", "job": {...}}`, `{"type": "drain"}`.
+- **Python entry point** `python -m burmese._child {zygote|worker} --app SPEC --socket PATH [--worker-id N --threads N]`. In both modes, the first statement is `signal.signal(SIGINT, SIG_IGN)`. A terminal's Ctrl-C reaches the whole process group, and only the supervisor decides shutdown.
+- **`zygote.py`** (`main(app_spec, socket_path)`), in order:
+  1. `load_app`.
+  2. If Django is configured, `django.db.connections.close_all()`.
+  3. `gc.collect(); gc.freeze()`.
+  4. Connect and send `zygote_hello`.
+  5. Loop: on `fork`, call `os.fork()`.
+     - The parent replies `forked`.
+     - The child closes the zygote socket, then runs `worker.serve(app, socket_path, worker_id, threads)` and `os._exit` with its result.
+  6. A `SIGCHLD` handler reaps with `waitpid(-1, WNOHANG)` and sends `exited`. The supervisor can't `waitpid` grandchildren, so this is how it learns exit codes.
+  7. The zygote exits when its socket hits EOF.
+  - The zygote must never start a thread: no logging handlers with threads, and no Redis or DB connections left open.
+- **`worker.py`** (`serve(app, socket_path, worker_id, threads) -> int`):
+  - Connect and send `hello`.
+  - A reader thread decodes frames and submits each `run` to a `ThreadPoolExecutor(threads)`.
+  - Each finished job writes `done` under a write lock. `rss_kib` is `resource.getrusage(RUSAGE_SELF).ru_maxrss`, normalized to KiB (macOS reports bytes).
+  - On `drain` or EOF: stop accepting, wait for in-flight jobs, return 0.
+  - `--start-method spawn` runs `worker` mode directly (`load_app` first) instead of forking from the zygote.
+- **Rust:**
 
 ```rust
-pub struct WorkerConfig { pub app: String, pub python: PathBuf /* sys.executable */, pub cwd: PathBuf, pub concurrency: usize,
-    pub queues: Vec<String>, pub hostname: String /* default "burmese@<host>" */, pub redis: burmese_redis::RedisConfig,
-    pub restore_interval: Duration /*10s*/, pub shutdown_timeout: Option<Duration> }
+// sizing.rs
+pub struct Sizing { pub processes: usize, pub threads: usize, pub concurrency: usize }
+pub fn resolve_sizing(c: Option<usize>, processes: Option<usize>, threads: Option<usize>, cpu_limit: Option<f64>, cpus: usize) -> Sizing;
+pub fn cgroup_cpu_limit(root: &Path) -> Option<f64>;      // reads <root>/cpu.max "quota period" | "max period"
+pub fn cgroup_memory_max(root: &Path) -> Option<u64>;     // reads <root>/memory.max in bytes | "max" → None
+pub fn memory_limit_kib(max_memory_per_child: Option<u64>, memory_max: Option<u64>, supervisor_rss_kib: u64, processes: usize) -> Option<u64>;
+// config.rs
+pub enum StartMethod { Fork, Spawn }
+pub struct WorkerConfig { pub app: String, pub python: PathBuf /* sys.executable */, pub cwd: PathBuf, pub sizing: Sizing,
+    pub start_method: StartMethod, pub queues: Vec<String>, pub hostname: String /* default "burmese@<host>" */,
+    pub redis: burmese_redis::RedisConfig, pub restore_interval: Duration /*10s*/, pub shutdown_timeout: Option<Duration>,
+    pub max_memory_per_child_kib: Option<u64>, pub max_tasks_per_child: Option<u64> }
+// pool.rs
 pub struct Job { pub id: String, pub task: String, pub args: Vec<Value>, pub kwargs: Map<String, Value>, pub request: Value }
 pub enum OutcomeState { Success, Failure, Retry }
 pub struct Outcome { pub id: String, pub state: OutcomeState, pub result: Value, pub exception: Option<ExceptionInfo>, pub traceback: Option<String> }
 #[async_trait] pub trait Executor: Send + Sync {
-    fn registered(&self) -> &HashSet<String>;        // task names reported by the children's hello
-    async fn acquire(&self) -> Box<dyn Slot>;        // waits for an idle child (back-pressure for the consumer)
+    fn registered(&self) -> &HashSet<String>;        // from zygote_hello
+    async fn acquire(&self) -> Box<dyn Slot>;        // waits until in-flight < concurrency and some accepting worker has a free thread
 }
-#[async_trait] pub trait Slot: Send { async fn run(self: Box<Self>, job: Job) -> Outcome; }   // ProcessPool's slot wraps one child
+#[async_trait] pub trait Slot: Send { async fn run(self: Box<Self>, job: Job) -> Outcome; }
 pub struct ProcessPool; impl ProcessPool { pub async fn start(cfg: &WorkerConfig) -> Result<Self, PoolError>; pub async fn shutdown(&self, timeout: Option<Duration>) } // impl Executor
 ```
 
-- The pool listens on a temp Unix socket. It spawns `cfg.concurrency` × `python -m burmese._child --app <app> --socket <path>` with `cwd = cfg.cwd`. Each child inherits stdout/stderr, so task prints appear in the worker log.
-- It waits for every hello and fails `start` if any child exits before saying hello. Report that child's exit code and the last stderr lines in `PoolError`.
-- If a child dies (EOF on its socket) while running a job, `Slot::run` on that child's slot returns `Failure` with `ExceptionInfo{exc_type: "WorkerLostError", exc_message: ["Worker exited prematurely: exitcode N."], exc_module: "billiard.exceptions"}`. The pool then spawns a replacement.
-- Children ignore SIGINT (`signal.signal(SIGINT, SIG_IGN)` first thing in `burmese._child.__main__`). A Ctrl-C in a terminal goes to the whole process group, and only the supervisor may decide shutdown. Shutdown closes the child's socket; the child exits on EOF once its current job is done.
-- Use `tokio::process` and `tokio::net::UnixListener`.
+- **Sizing rules:**
+  - `processes = processes.or(ceil(cpu_limit)).unwrap_or(cpus)`, capped at `c` when `c` is given.
+  - `threads = threads.or(c.map(|c| ceil(c / processes))).unwrap_or(8)`.
+  - `concurrency = c.unwrap_or(processes * threads)`, capped at `processes * threads`.
+- **`memory_limit_kib`** returns the explicit value if set. Otherwise, when `memory_max` is set, it returns `(0.8 × memory_max/1024 − supervisor_rss_kib) / processes`, else `None`.
+- **Pool behavior:**
+  - `acquire` picks the accepting worker with the most free threads.
+  - **Drain** a worker when a `done` frame's `rss_kib` exceeds the memory limit, or when the worker's completed-job count reaches `max_tasks_per_child`. Mark it non-accepting, send `drain`, and when `exited` arrives, send `fork` for a replacement with the same `worker_id`. Drained workers finish their in-flight jobs normally.
+  - **Crash:** when a worker's socket hits EOF while jobs are still in flight, every in-flight job on it returns `Failure` with `ExceptionInfo{exc_type: "WorkerLostError", exc_message: ["Worker exited prematurely: exitcode N."], exc_module: "billiard.exceptions"}`. N comes from the zygote's `exited` frame, waiting up to 1s for it. The pool then forks a replacement.
+  - If the zygote itself dies, `start` a new one, then fork replacements.
+  - `start` fails, naming the import error and the last stderr lines, if the zygote exits before `zygote_hello`.
+  - Use `tokio::process` and `tokio::net::UnixListener`.
 
-- [ ] **Step 1: Write failing tests** (gated on `BURMESE_PY`, with cwd `testapps/django_app` and app `proj`):
-  - `pool_starts_and_reports_tasks`: `registered()` contains `sampleapp.tasks.add`.
-  - `runs_job`: add(2,3) gives Success with result 5.
-  - `child_death_reports_worker_lost_and_recovers`: run `die`, which gives Failure with `exc_type == "WorkerLostError"`. Then add(1,1) on the next slot succeeds.
-  - `runs_concurrently`: `concurrency=2`, two `sleep_for(1)` jobs finish in under 1.8s.
-  - `bad_app_fails_start`: `app = "nope_missing"` makes `start` return an `Err` that names the import failure.
-- [ ] **Step 2: Run** `cargo test -p burmese-worker --test pool`. Expected: FAIL.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run the tests.** Expected: PASS.
-- [ ] **Step 5: Commit:** `feat(worker): python child process pool`.
+- [ ] **Step 1: Write failing tests.**
+  - Rust unit tests in `sizing.rs`:
+    - `defaults_from_cpu_limit`: (None, None, None, Some(2.0), 8) gives 2×8, c=16.
+    - `c_splits_across_processes`: (Some(16), None, None, None, 4) gives 4×4, c=16.
+    - `c_not_divisible`: (Some(5), None, None, Some(2.0), 8) gives 2×3, c=5.
+    - `processes_capped_by_c`: (Some(2), Some(4), None, …) gives processes 2.
+    - `cgroup_parsing`: tmp files `"200000 100000"` give 2.0, `"max 100000"` gives None, `"536870912"` gives 512 MiB, `"max"` gives None.
+    - `memory_limit_formula`: explicit wins; (None, Some(1 GiB), 50_000, 2) gives `(838_860 − 50_000) / 2`.
+  - Python tests in `tests/test_worker_procs.py`. They drive the zygote with a minimal in-test socket server written in Python:
+    - `test_workers_are_forked_from_zygote`: fork 2 workers; each worker's `psutil.Process(pid).ppid()` equals the zygote pid.
+    - `test_threads_run_concurrently_in_one_worker`: threads=4; four `sleep_for(1)` jobs complete in under 1.8s.
+    - `test_concurrent_bound_requests_isolated`: threads=2; `whoami(0.5)` for ids A and B at once return `[A, 0]` and `[B, 0]`.
+    - `test_drain_finishes_in_flight`: run `sleep_for(1)`, send `drain` immediately; the job completes, then `exited` with exitcode 0.
+    - `test_print_heavy_task`: `noisy` returns `"quiet"`, and protocol frames stay intact.
+    - `test_zygote_ignores_sigint`.
+  - Rust integration tests in `crates/burmese-worker/tests/pool.rs`, gated on `BURMESE_PY`, cwd `testapps/django_app`, app `proj`:
+    - `pool_starts_and_reports_tasks`.
+    - `runs_job`: add(2,3) gives 5.
+    - `worker_death_fails_all_in_flight_and_recovers`: processes=1, threads=2. Run `sleep_for(2)` and `die` together; both outcomes are `WorkerLostError`, and a following add(1,1) succeeds.
+    - `memory_guard_drains_and_reforks`: processes=1, threads=1, `max_memory_per_child_kib = baseline + 50 MiB`. Run `hog(100)`, which succeeds, and record the worker pid. The next job runs on a new pid.
+    - `max_tasks_per_child_reforks`: `max_tasks_per_child = 2`; the third job runs on a new pid.
+    - `spawn_start_method_works`: `StartMethod::Spawn` runs add.
+    - `bad_app_fails_start`.
+- [ ] **Step 2: Run** `uv run pytest tests/test_worker_procs.py` and `cargo test -p burmese-worker`. Expected: FAIL.
+- [ ] **Step 3: Implement** the Python zygote and worker, then `sizing.rs`, `ipc.rs` and `pool.rs`.
+- [ ] **Step 4: Run both test sets.** Expected: PASS.
+- [ ] **Step 5: Commit:** `feat(worker): zygote-forked M×N process/thread pool with memory guard`.
 
 ### Task 12: Consumer loop: ETA, expires, dispatch, ack, record, store (`consumer.rs`)
 
@@ -645,20 +704,21 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
 - Modify: `crates/burmese-py/src/lib.rs` (add `run_worker`), `tests/workers.py` (`start_burmese_worker`)
 
 **Interfaces:**
-- Consumes: `load_app` (Task 10), `WorkerConfig` / `ProcessPool` / `Consumer` (Tasks 11–12), and the Redis types (Tasks 7–9).
+- Consumes: `load_app` (Task 10), `WorkerConfig` / `resolve_sizing` / `ProcessPool` / `Consumer` (Tasks 11–12), and the Redis types (Tasks 7–9).
 - Produces `burmese_worker::run(cfg: WorkerConfig) -> Result<(), WorkerError>`:
   - Builds the tokio runtime, connects the broker/backend/store, starts the pool, and runs the consumer.
-  - The first SIGINT/SIGTERM does a warm shutdown. A second one aborts: kill the children, leaving unacked messages for the visibility sweep.
+  - The first SIGINT/SIGTERM does a warm shutdown. A second one aborts: kill the zygote and workers, leaving unacked messages for the visibility sweep.
 - Produces `_native.run_worker(config: dict) -> None`, called with the GIL released (`py.allow_threads`). It raises `RuntimeError` on failure.
 - Produces the `burmese` CLI (argparse):
-  - `burmese -A APP worker [-Q q1,q2] [-c N] [-n NAME] [-l LEVEL]`.
-  - `-c` defaults to `os.cpu_count()`; `-Q` defaults to `app.conf.task_default_queue`; `-l` defaults to `info` (maps to a tracing `EnvFilter`).
-  - Reads `broker_url`, `result_backend`, `broker_transport_options["visibility_timeout"]` and `result_expires` from `load_app(APP).conf`.
+  - `burmese -A APP worker [-Q q1,q2] [-c N] [--processes M] [--threads N] [--start-method fork|spawn] [-n NAME] [-l LEVEL]`.
+  - Sizing goes through `resolve_sizing` (Task 11); `-c` falls back to `app.conf.worker_concurrency` when set. `-Q` defaults to `app.conf.task_default_queue`. `--start-method` defaults to `fork`. `-l` defaults to `info` (maps to a tracing `EnvFilter`).
+  - Reads `broker_url`, `result_backend`, `broker_transport_options["visibility_timeout"]`, `result_expires`, `worker_max_memory_per_child` and `worker_max_tasks_per_child` from `load_app(APP).conf`. The launcher process loads the app only to read config and never runs tasks.
   - Exits with a clear error if either URL isn't `redis://` or `rediss://`, e.g. "Burmese supports only Redis brokers; got amqp://…".
-  - The worker banner logs the hostname, queues, concurrency and registered task count.
+  - The worker banner logs the hostname, queues, processes × threads (concurrency), the memory limit per process (or "none"), the start method and the registered task count.
 
 - [ ] **Step 1: Write failing tests** in `tests/test_cli.py`:
   - `test_rejects_non_redis_broker`: env override `BURMESE_TEST_REDIS_URL=amqp://x` and a non-zero exit with "only Redis" in stderr.
+  - `test_sizing_flags`: `--processes 2 --threads 3` puts "2 × 3" in the banner, and `psutil` shows 2 worker processes under the zygote.
   - `test_worker_starts_and_runs_add`: `start_burmese_worker()`, then `add.delay(2,3).get(timeout=15) == 5`.
   - `test_ctrl_c_lets_running_task_finish`: start `sleep_for(3)`. Once it's running, `os.killpg(proc.pid, SIGINT)` (start the worker with `start_new_session=True`). The task still completes with SUCCESS, and the worker exits 0.
   - `test_sigterm_warm_shutdown_requeues_eta`: send `add.apply_async((1,1), countdown=3600)`, wait until `HLEN unacked == 1`, SIGTERM, process exits 0 within 10s. Then `LLEN celery == 1` and `HLEN unacked == 0`.
@@ -683,6 +743,7 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
   - `test_noisy_task_does_not_break_ipc`: `noisy.delay().get(timeout=15) == "quiet"`, then `add` still works.
   - `test_dashboard_records_lifecycle`: after `retry_then_succeed` completes, `HGETALL burmese:task:<id>` has state `SUCCESS` and retries `2`.
   - `test_mixed_fleet_exactly_once`: start one Celery worker and one Burmese worker (each `-c 2`). Send 200 `add(i, i)`; every `.get()` returns `2*i`. Each task ran exactly once: the result keys plus `burmese:task:*` records cover all 200, and the Celery worker's log or the hooks counter shows no duplicates. Use `hooked` with `RPUSH` counts and assert each id has exactly one `before_start`.
+  - `test_memory_vs_celery` (Linux only; skip elsewhere, since PSS needs Linux): start `celery worker -c 16`, put 16 `sleep_for(3)` in flight, and sum `psutil` PSS over the worker's process tree. Repeat with `burmese worker -c 16` (default processes, so 2 × 8 on a 2-CPU limit; pass `--processes 2` for a stable result). Assert the Burmese total is under 0.5 × Celery's, and print both numbers.
   - `test_restore_after_burmese_crash`: SIGKILL a Burmese worker while it holds an ETA (countdown 2s) message, then rewrite its `unacked_index` score to `now-3601`. A newly started Burmese worker, or a Celery worker (parametrize both), runs it.
 - [ ] **Step 2: Run** `uv run pytest tests/test_e2e_interop.py`. Expected: the new tests fail only where bugs remain. Fix them in the owning crate, adding a unit test there first.
 - [ ] **Step 3: Run `make test-matrix`.** Expected: all pass on both Celery versions.
