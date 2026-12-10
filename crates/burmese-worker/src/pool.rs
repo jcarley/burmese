@@ -811,14 +811,17 @@ impl Inner {
             tracing::warn!("ignoring worker with unknown id {wid} (pid {pid})");
             return None;
         }
-        if let Phase::Launching {
-            pid: Some(expected),
-        } = st.phases[wid]
-            && expected != pid
-        {
-            // A launch that missed its deadline and was replaced: send it away
-            // (closing its socket makes it exit).
-            tracing::warn!("ignoring stale worker {wid} (pid {pid}; expected pid {expected})");
+        // Another process owns the slot: this one is from a launch that missed
+        // its deadline and was replaced (a slow zygote can fork both). Kill it,
+        // or the slot would run two processes.
+        let owner = match st.phases[wid] {
+            Phase::Launching { pid: Some(owner) } => Some(owner),
+            Phase::Running { pid: owner, .. } | Phase::Exiting { pid: owner } => Some(owner),
+            Phase::Launching { pid: None } | Phase::Gone => None,
+        };
+        if let Some(owner) = owner.filter(|&owner| owner != pid) {
+            tracing::warn!("killing stale worker {wid} (pid {pid}; the slot has pid {owner})");
+            send_kill(pid);
             return None;
         }
         if let Some(rss) = rss_kib {
@@ -1457,6 +1460,77 @@ mod tests {
         }
         assert_eq!(lines[3], "x".repeat(200 * 1024 - 3 * MAX_LINE));
         assert_eq!(lines[4], "short");
+    }
+
+    fn test_inner(processes: usize) -> Arc<Inner> {
+        let dir = std::env::temp_dir();
+        Arc::new(Inner {
+            cfg: WorkerConfig::new("proj", "/usr/bin/python3"),
+            socket_path: dir.join("unused"),
+            socket_dir: dir,
+            state: Mutex::new(State {
+                phases: vec![Phase::Gone; processes],
+                launch_gen: vec![0; processes],
+                failures: vec![0; processes],
+                ..State::default()
+            }),
+            changed: Notify::new(),
+            permits: Arc::new(Semaphore::new(1)),
+            cancel: CancellationToken::new(),
+            next_conn: AtomicU64::new(1),
+        })
+    }
+
+    fn hello(inner: &Inner, pid: u32) -> Option<u64> {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        inner.on_worker_hello(0, pid, None, None, tx)
+    }
+
+    fn exits_within(child: &mut std::process::Child, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A slow zygote answers a launch that missed its deadline after the slot
+    /// was relaunched: both forks say hello, only one may own the slot.
+    #[test]
+    fn late_fork_after_relaunch_leaves_one_worker() {
+        let sleeper = || {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap()
+        };
+        for first_hello_wins in [true, false] {
+            let inner = test_inner(1);
+            let (mut a, mut b) = (sleeper(), sleeper());
+            // The relaunch is waiting for its pid; the zygote reports the
+            // original fork (a) first, then the relaunch's (b).
+            inner.lock().phases[0] = Phase::Launching { pid: None };
+            inner.on_forked(0, a.id());
+            inner.on_forked(0, b.id());
+            if first_hello_wins {
+                assert!(hello(&inner, a.id()).is_some());
+            }
+            assert_eq!(hello(&inner, b.id()), None, "b is refused");
+            assert!(exits_within(&mut b, Duration::from_secs(5)), "b is killed");
+            if !first_hello_wins {
+                assert!(hello(&inner, a.id()).is_some());
+            }
+            let st = inner.lock();
+            assert_eq!(st.conns.len(), 1);
+            assert!(matches!(st.phases[0], Phase::Running { pid, .. } if pid == a.id()));
+            drop(st);
+            assert!(a.try_wait().unwrap().is_none(), "a keeps running");
+            a.kill().unwrap();
+            a.wait().unwrap();
+        }
     }
 
     #[test]

@@ -39,6 +39,8 @@ The final review of iterations 0–1 left these four items open. They didn't blo
 
 ## 4. A slow fork can leave an extra worker process for one slot
 
+**Done (2026-12-10):** a hello for a slot another process owns (launching with a known pid, running or exiting) is refused and that process killed. A hello for a `Gone` slot or one still waiting for its pid is accepted, as before.
+
 - **Where:** `crates/burmese-worker/src/pool.rs`: `launch_deadline` and `on_worker_hello`.
 - **Problem:**
   - In fork mode, the launch deadline can expire while the slot is still waiting for the zygote's "forked" reply, so no pid is known yet.
