@@ -1,3 +1,29 @@
 [workspace]
 resolver = "3"
-members = ["crates/app"]
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+burmese-core = { path = "crates/burmese-core" }
+burmese-redis = { path = "crates/burmese-redis" }
+burmese-worker = { path = "crates/burmese-worker" }
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+libc = "0.2"
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+async-trait = "0.1"
+tracing = "0.1"
+
+# Shared deps are declared up front for later tasks; silence the warning until they're all used.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"

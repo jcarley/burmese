@@ -17,16 +17,28 @@ Burmese is a Rust replacement for the Python background job runner [Celery](http
 
 ## Current state
 
-The repository is an early skeleton: a Cargo workspace (`resolver = "3"`, edition 2024) with one placeholder binary crate, `crates/app`. New crates go under `crates/` and must be added to `members` in the root `Cargo.toml`. No PyO3/maturin build, Redis dependency, or test suite exists yet. Update this file as those pieces land.
+A Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a maturin-built Python package.
+
+- `crates/burmese-core`: broker-agnostic types and traits.
+- `crates/burmese-redis`: Redis broker/result backend (the only crate that may use the `redis` crate).
+- `crates/burmese-worker`: worker supervisor and process pool.
+- `crates/burmese-py`: PyO3 extension, built as `burmese._native` (abi3-py310). Its `extension-module` feature is enabled only by maturin, so plain `cargo build/test` links normally.
+- `python/burmese/`: the Python package (`__init__.py`, `cli.py` stub). `pyproject.toml` configures maturin; `tests/` holds pytest tests.
+- Dev Python is pinned to 3.12 (`.python-version`); `make dev` creates `.venv` with uv and runs `maturin develop`.
+
+New crates go under `crates/` and are picked up by the `members` glob. Update this file as more pieces land.
 
 ## Commands
 
 ```sh
-cargo build                          # build the whole workspace
-cargo run -p app                     # run the app binary
-cargo test                           # run all tests in the workspace
-cargo test -p <crate>                # tests for one crate
-cargo test -p <crate> <test_name>    # run a single test (substring match on test path)
+make dev                             # uv venv + install maturin and '.[test]' + maturin develop
+make test                            # test-rust + test-python
+make test-rust                       # cargo test --workspace (exports BURMESE_PY=.venv/bin/python)
+make test-python                     # uv run pytest tests
+make lint                            # cargo fmt --check + clippy -D warnings
+
+cargo build --workspace              # build the whole workspace
+cargo test -p <crate> <test_name>    # run a single Rust test (substring match on test path)
 cargo test -- --nocapture            # show println! output from tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all

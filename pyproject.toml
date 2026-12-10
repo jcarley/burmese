@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "burmese"
+version = "0.1.0"
+description = "A Rust drop-in replacement for the Celery worker"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+django = ["django>=5.0"]
+test = ["pytest", "psutil", "celery[redis]>=5.3", "django>=5.0", "redis"]
+
+[project.scripts]
+burmese = "burmese.cli:main"
+
+[tool.maturin]
+python-source = "python"
+manifest-path = "crates/burmese-py/Cargo.toml"
+module-name = "burmese._native"
+features = ["extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
