@@ -1,0 +1,104 @@
+import os
+import sys
+import time
+
+import redis
+from celery import Task, shared_task
+from django.conf import settings
+
+_HOG = []
+
+
+@shared_task
+def add(x, y):
+    return x + y
+
+
+@shared_task
+def boom(msg):
+    raise ValueError(msg)
+
+
+@shared_task(bind=True, max_retries=3)
+def retry_then_succeed(self):
+    if self.request.retries < 2:
+        raise self.retry(countdown=1)
+    return "ok after 2"
+
+
+@shared_task(bind=True, max_retries=2)
+def always_retry(self):
+    raise self.retry(exc=RuntimeError("nope"), countdown=1)
+
+
+@shared_task
+def sleep_for(seconds):
+    time.sleep(seconds)
+
+
+@shared_task
+def echo(value):
+    return value
+
+
+@shared_task
+def noisy():
+    for i in range(10_000):
+        print(f"noisy stdout line {i}")
+        print(f"noisy stderr line {i}", file=sys.stderr)
+    return "quiet"
+
+
+@shared_task
+def die():
+    os._exit(1)
+
+
+@shared_task
+def unencodable():
+    return {1, 2}
+
+
+@shared_task(bind=True)
+def whoami(self, delay):
+    time.sleep(delay)
+    return [self.request.id, self.request.retries]
+
+
+@shared_task
+def hog(mb):
+    _HOG.append(bytearray(mb * 2**20))
+    return mb
+
+
+@shared_task
+def count_users():
+    from django.contrib.auth.models import User
+
+    return User.objects.count()
+
+
+class HookedTask(Task):
+    def _record(self, task_id, name):
+        r = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+        r.rpush(f"testapp:hooks:{task_id}", name)
+
+    def before_start(self, task_id, args, kwargs):
+        self._record(task_id, "before_start")
+
+    def on_success(self, retval, task_id, args, kwargs):
+        self._record(task_id, "on_success")
+
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        self._record(task_id, "on_failure")
+
+    def on_retry(self, exc, task_id, args, kwargs, einfo):
+        self._record(task_id, "on_retry")
+
+    def after_return(self, status, retval, task_id, args, kwargs, einfo):
+        self._record(task_id, "after_return")
+
+
+@shared_task(base=HookedTask)
+def hooked(x):
+    return x
