@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -45,7 +46,12 @@ _REDIS_URL = os.environ.get("BURMESE_TEST_REDIS_URL", "redis://localhost:6379/15
 CELERY_BROKER_URL = _REDIS_URL
 # Tests set BURMESE_TEST_RESULT_BACKEND="" to run without a result backend.
 CELERY_RESULT_BACKEND = os.environ.get("BURMESE_TEST_RESULT_BACKEND", _REDIS_URL) or None
+CELERY_BROKER_TRANSPORT_OPTIONS = json.loads(os.environ.get("BURMESE_TEST_TRANSPORT_OPTIONS", "{}"))
 if "BURMESE_TEST_VISIBILITY_TIMEOUT" in os.environ:
-    CELERY_BROKER_TRANSPORT_OPTIONS = {
-        "visibility_timeout": os.environ["BURMESE_TEST_VISIBILITY_TIMEOUT"]
-    }
+    CELERY_BROKER_TRANSPORT_OPTIONS["visibility_timeout"] = os.environ[
+        "BURMESE_TEST_VISIBILITY_TIMEOUT"
+    ]
+if "BURMESE_TEST_TASK_QUEUES" in os.environ:
+    from kombu import Queue
+
+    CELERY_TASK_QUEUES = [Queue(q) for q in os.environ["BURMESE_TEST_TASK_QUEUES"].split(",")]

@@ -231,7 +231,74 @@ def _config(argv=(), **conf):
     app = Celery("t", set_as_current=False)
     app.conf.update(broker_url="redis://localhost:6379/0", **conf)
     args = cli.build_parser().parse_args(["-A", "t", "worker", *argv])
-    return cli.worker_config(args, app.conf)
+    return cli.worker_config(args, app.conf, app.amqp.queues)
+
+
+def test_queues_default_to_task_queues():
+    from kombu import Queue
+
+    cfg = _config(task_queues=[Queue("celery"), Queue("low"), Queue("celery")])
+    assert cfg["queues"] == ["celery", "low"]
+    assert _config()["queues"] == ["celery"]
+    assert _config(task_default_queue="jobs")["queues"] == ["jobs"]
+    assert _config(["-Q", "a,b,a, ,b"])["queues"] == ["a", "b"]
+
+
+def test_transport_options_passed_or_rejected():
+    cfg = _config(
+        broker_transport_options={
+            "priority_steps": [0, 5],
+            "sep": ":",
+            "visibility_timeout": 60,
+            "retry_on_timeout": True,
+            "queue_order_strategy": "round_robin",
+        }
+    )
+    assert cfg["priority_steps"] == [0, 5]
+    assert cfg["sep"] == ":"
+    for bad in (
+        {"global_keyprefix": "app:"},
+        {"unacked_key": "mine"},
+        {"queue_order_strategy": "priority"},
+        {"ack_emulation": False},
+        {"made_up_option": 1},
+    ):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            _config(broker_transport_options=bad)
+
+
+def test_global_keyprefix_fails_at_startup(django_app):
+    r = _run_cli({"BURMESE_TEST_TRANSPORT_OPTIONS": '{"global_keyprefix": "app:"}'})
+    assert r.returncode != 0
+    assert r.stderr.startswith("error:"), r.stderr
+    assert "global_keyprefix" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_supervisor_module_imports_no_app_code():
+    code = (
+        "import sys, burmese._supervise; "
+        "print(sorted({m.split('.')[0] for m in sys.modules} & {'celery', 'kombu', 'django'}))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "[]"
+
+
+def test_launcher_execs_into_slim_supervisor(burmese):
+    proc = burmese()
+    sup = psutil.Process(proc.pid)  # same PID: exec, not a child
+    cmdline = sup.cmdline()
+    assert "burmese._supervise" in cmdline, cmdline
+    # The config (with the broker URL, which may hold credentials) isn't on argv.
+    assert not any("redis://" in a for a in cmdline), cmdline
+    assert _tasks().add.delay(1, 2).get(timeout=15) == 3
+
+
+def test_consumes_task_queues_without_q(burmese):
+    burmese(extra_env={"BURMESE_TEST_TASK_QUEUES": "celery,routed"})
+    res = _tasks().add.apply_async((4, 5), queue="routed")
+    assert res.get(timeout=15) == 9
 
 
 def test_redis_timeouts_mapped_from_celery_config():

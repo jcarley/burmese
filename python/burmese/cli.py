@@ -1,19 +1,21 @@
 """The ``burmese`` command line (``burmese -A APP worker ...``).
 
-This process loads the Celery app only to read its configuration; it never
-runs tasks. Tasks run in worker processes forked from a zygote that the Rust
-supervisor (``_native.run_worker``) starts.
+This process loads the Celery app only to read its configuration, then
+re-execs into ``burmese._supervise`` (the Rust supervisor, without the app).
+Tasks run in worker processes forked from a zygote that the supervisor starts.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import socket
 import sys
+import tempfile
 from datetime import timedelta
-from typing import Any
+from typing import Any, NoReturn
 
 REDIS_SCHEMES = ("redis://", "rediss://")
 
@@ -34,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     worker = commands.add_parser("worker", help="consume and run tasks")
     worker.add_argument(
-        "-Q", "--queues", help="comma-separated queues (default: task_default_queue)"
+        "-Q", "--queues", help="comma-separated queues (default: task_queues, else task_default_queue)"
     )
     worker.add_argument(
         "-c",
@@ -101,14 +103,82 @@ def _check_redis(kind: str, url: Any) -> str | None:
     return f"Burmese supports only Redis {kind}; got {got}"
 
 
-def worker_config(args: argparse.Namespace, conf: Any) -> dict[str, Any]:
-    """The config dict for ``_native.run_worker`` from the CLI and ``app.conf``."""
-    transport = conf.broker_transport_options or {}
-    queues = (
-        [q.strip() for q in args.queues.split(",") if q.strip()]
-        if args.queues
-        else [conf.task_default_queue]
-    )
+# kombu's Redis `broker_transport_options` (kombu.transport.redis.Channel
+# .from_transport_options), by what Burmese does with them.
+TRANSPORT_OPTIONS_USED = {
+    "visibility_timeout",
+    "priority_steps",
+    "sep",
+    "socket_timeout",
+    "socket_connect_timeout",
+}
+# Ignored: they tune connections, publishing or fanout (which Burmese doesn't
+# use), never key names or delivery semantics.
+TRANSPORT_OPTIONS_HARMLESS = {
+    "socket_keepalive",
+    "socket_keepalive_options",
+    "retry_on_timeout",
+    "health_check_interval",
+    "max_connections",
+    "client_name",
+    "fanout_prefix",
+    "fanout_patterns",
+    "deadletter_queue",
+    "unacked_mutex_expire",
+    "unacked_restore_limit",
+    "unacked_restore_interval",
+    "unacked_restore_throttle",
+    "polling_interval",
+    "max_retries",
+    "interval_start",
+    "interval_step",
+    "interval_max",
+}
+# Accepted only at kombu's default value.
+TRANSPORT_OPTIONS_DEFAULT_ONLY = {
+    "queue_order_strategy": "round_robin",
+    "ack_emulation": True,
+    "body_encoding": "base64",
+}
+
+
+def _check_transport_options(options: dict[str, Any]) -> None:
+    """Raise ``ValueError`` for options Burmese can't honor.
+
+    Anything that changes Redis key names (``global_keyprefix``,
+    ``unacked_key``, ...) or delivery semantics would make Burmese consume
+    the wrong keys, or none, without a word: fail at startup instead.
+    """
+    bad = []
+    for key, value in options.items():
+        if key in TRANSPORT_OPTIONS_USED or key in TRANSPORT_OPTIONS_HARMLESS:
+            continue
+        if key in TRANSPORT_OPTIONS_DEFAULT_ONLY and value == TRANSPORT_OPTIONS_DEFAULT_ONLY[key]:
+            continue
+        bad.append(key)
+    if bad:
+        raise ValueError(
+            f"broker_transport_options {', '.join(sorted(bad))} not supported by Burmese "
+            "(it would read different Redis keys or deliver differently than Celery)"
+        )
+
+
+def worker_config(
+    args: argparse.Namespace, conf: Any, queues: Any = None
+) -> dict[str, Any]:
+    """The config dict for ``_native.run_worker`` from the CLI and ``app.conf``.
+
+    ``queues`` are the names to consume when ``-Q`` isn't given: Celery's
+    ``app.amqp.queues`` (``task_queues``, else ``task_default_queue``).
+    """
+    transport = dict(conf.broker_transport_options or {})
+    _check_transport_options(transport)
+    if args.queues:
+        names = [q.strip() for q in args.queues.split(",")]
+    else:
+        names = list(queues) if queues else [conf.task_default_queue]
+    names = list(dict.fromkeys(q for q in names if q))  # dedupe, keep order
+    priority_steps = transport.get("priority_steps")
     return {
         "app": args.app,
         "python": sys.executable,
@@ -117,11 +187,13 @@ def worker_config(args: argparse.Namespace, conf: Any) -> dict[str, Any]:
         "processes": args.processes,
         "threads": args.threads,
         "start_method": args.start_method,
-        "queues": queues,
+        "queues": names,
         "hostname": _expand_hostname(args.hostname) if args.hostname else None,
         "broker_url": conf.broker_url,
         "result_backend": conf.result_backend or None,
         "visibility_timeout": _seconds(transport.get("visibility_timeout")),
+        "priority_steps": None if priority_steps is None else [int(s) for s in priority_steps],
+        "sep": transport.get("sep"),
         # Unset: Burmese's defaults (10 s response, 5 s connect), not redis-rs's
         # 0.5 s / 1 s. The result backend's are Celery's (redis_socket_timeout
         # defaults to 120 s).
@@ -137,7 +209,6 @@ def worker_config(args: argparse.Namespace, conf: Any) -> dict[str, Any]:
 
 
 def run_worker(args: argparse.Namespace) -> int:
-    from burmese import _native
     from burmese._app import load_app
 
     # As `celery -A` does: the app is importable from the current directory,
@@ -159,25 +230,35 @@ def run_worker(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 1
     try:
-        config = worker_config(args, conf)
+        config = json.dumps(worker_config(args, conf, app.amqp.queues)).encode()
     except (TypeError, ValueError) as e:
         print(f"error: invalid configuration: {e}", file=sys.stderr)
         return 1
+    _exec_supervisor(config)
+    raise AssertionError("unreachable: exec returned")
 
+
+def _exec_supervisor(config: bytes) -> NoReturn:
+    """Replace this process (same PID, so signals and PID 1 behave the same)
+    with ``burmese._supervise``, which doesn't hold the app this one loaded."""
+    # The config goes through an unlinked file inherited across exec: never
+    # argv or env, where the broker URL's credentials would be visible.
+    f = tempfile.TemporaryFile()
+    f.write(config)
+    f.flush()
+    f.seek(0)
+    fd = f.fileno()
+    os.set_inheritable(fd, True)
     # The Rust supervisor handles SIGINT/SIGTERM itself (first: warm shutdown,
-    # second: cold). Python's own SIGINT handler would still be called after
-    # Rust's (tokio chains to a previously installed C handler) and raise
-    # KeyboardInterrupt once run_worker returns. SIG_IGN is never chained, so
-    # Ctrl-C reaches only the Rust handler and ends in a clean exit.
-    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        _native.run_worker(config)
-    except (RuntimeError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    finally:
-        signal.signal(signal.SIGINT, previous)
-    return 0
+    # second: cold). A Python SIGINT handler would be chained after Rust's and
+    # raise KeyboardInterrupt on exit. SIG_IGN survives exec, and Python
+    # installs no handler of its own when SIGINT starts ignored, so Ctrl-C
+    # reaches only the Rust handler.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    argv = [sys.executable, "-m", "burmese._supervise", "--config-fd", str(fd)]
+    os.execv(sys.executable, argv)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -81,6 +81,15 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     if let Some(vt) = secs(opt(config, "visibility_timeout")?) {
         cfg.redis.visibility_timeout = vt;
     }
+    if let Some(steps) = opt::<Vec<u8>>(config, "priority_steps")? {
+        if steps.is_empty() {
+            return Err(PyValueError::new_err("priority_steps must not be empty"));
+        }
+        cfg.redis.priority_steps = steps;
+    }
+    if let Some(sep) = opt::<String>(config, "sep")? {
+        cfg.redis.sep = sep;
+    }
     if let Some(t) = secs(opt(config, "socket_timeout")?) {
         cfg.redis.socket_timeout = Some(t);
     }
