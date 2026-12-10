@@ -3,6 +3,7 @@
 //! The only crate allowed to name Redis keys or depend on the `redis` crate.
 mod broker;
 mod keys;
+mod restore;
 
 pub use broker::RedisBroker;
 pub use keys::brpop_keys;

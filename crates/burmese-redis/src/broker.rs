@@ -5,10 +5,11 @@
 //! ack-emulation records of `QoS.append`, and `_remove_from_indices` for ack.
 use crate::RedisConfig;
 use crate::keys::{UNACKED, UNACKED_INDEX, brpop_keys, queue_of_key};
+use crate::restore::{self, RestoreError};
 use async_trait::async_trait;
 use burmese_core::protocol::parse_envelope;
 use burmese_core::traits::{Broker, BrokerError, Delivery, DeliveryTag};
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, MultiplexedConnection};
 use redis::{RedisError, Value as RValue};
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,6 +67,10 @@ fn blocking_config() -> ConnectionManagerConfig {
 
 fn redis_err(e: RedisError) -> BrokerError {
     BrokerError::Message(format!("redis: {e}"))
+}
+
+fn restore_err(e: RestoreError) -> BrokerError {
+    BrokerError::Message(e.to_string())
 }
 
 fn brpop_err(e: BrpopError) -> BrokerError {
@@ -319,18 +324,68 @@ impl Broker for RedisBroker {
         Ok(())
     }
 
-    /// Placeholder until Task 8 (`restore.rs`).
-    async fn restore(&self, _tag: &DeliveryTag) -> Result<(), BrokerError> {
-        Err(BrokerError::Message(
-            "RedisBroker::restore not implemented until Task 8".into(),
-        ))
+    /// kombu `restore_by_tag(tag, leftmost=False)`, as used by `restore_unacked` at
+    /// warm shutdown: `RPUSH` back with `redelivered` set. A tag with no record
+    /// (already acked or restored by another worker) is a no-op.
+    async fn restore(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
+        let mut tx = self.transaction_conn().await?;
+        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg)
+            .await
+            .map_err(restore_err)?;
+        Ok(())
     }
 
-    /// Placeholder until Task 8 (`restore.rs`).
+    /// kombu `QoS.restore_visible(num=10)`. Returns the number of messages pushed
+    /// back; `Ok(0)` without touching anything when another worker holds the mutex.
     async fn restore_visible(&self) -> Result<usize, BrokerError> {
-        Err(BrokerError::Message(
-            "RedisBroker::restore_visible not implemented until Task 8".into(),
-        ))
+        let mut conn = self.conn.clone();
+        let token = uuid::Uuid::new_v4().to_string();
+        if !restore::acquire_mutex(&mut conn, &token)
+            .await
+            .map_err(redis_err)?
+        {
+            return Ok(0);
+        }
+        let swept = self.sweep().await;
+        if let Err(e) = restore::release_mutex(&mut conn, &token).await {
+            // It expires on its own after `unacked_mutex_expire`.
+            warn!(error = %e, "could not release unacked_mutex");
+        }
+        swept
+    }
+}
+
+impl RedisBroker {
+    /// A connection of its own for `WATCH`/`MULTI`/`EXEC`. Never the shared
+    /// `ConnectionManager`: other commands would interleave with the transaction,
+    /// and a silent reconnect would drop the `WATCH` and let `EXEC` run unguarded.
+    async fn transaction_conn(&self) -> Result<MultiplexedConnection, BrokerError> {
+        self.client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(redis_err)
+    }
+
+    /// The body of `restore_visible`, run while holding `unacked_mutex`.
+    async fn sweep(&self) -> Result<usize, BrokerError> {
+        let mut conn = self.conn.clone();
+        let tags = restore::visible_tags(&mut conn, &self.cfg)
+            .await
+            .map_err(redis_err)?;
+        if tags.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.transaction_conn().await?;
+        let mut restored = 0;
+        for tag in &tags {
+            if restore::restore_by_tag(&mut tx, tag, &self.cfg)
+                .await
+                .map_err(restore_err)?
+            {
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 }
 
