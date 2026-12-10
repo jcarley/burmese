@@ -329,7 +329,9 @@ impl Broker for RedisBroker {
     /// (already acked or restored by another worker) is a no-op.
     async fn restore(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
         let mut tx = self.transaction_conn().await?;
-        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg)
+        // Uncapped like kombu's `client.transaction`: a contended restore at warm
+        // shutdown must not leave the message waiting a whole visibility timeout.
+        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg, None)
             .await
             .map_err(restore_err)?;
         Ok(())
@@ -378,11 +380,16 @@ impl RedisBroker {
         let mut tx = self.transaction_conn().await?;
         let mut restored = 0;
         for tag in &tags {
-            if restore::restore_by_tag(&mut tx, tag, &self.cfg)
-                .await
-                .map_err(restore_err)?
-            {
-                restored += 1;
+            let attempts = Some(restore::SWEEP_ATTEMPTS);
+            match restore::restore_by_tag(&mut tx, tag, &self.cfg, attempts).await {
+                Ok(true) => restored += 1,
+                Ok(false) => {}
+                // A busy `unacked` hash, not a failure: leave the tag for the next
+                // sweep and go on with the rest.
+                Err(e @ RestoreError::Contended { .. }) => {
+                    warn!(error = %e, "skipping contended unacked tag until the next sweep");
+                }
+                Err(e) => return Err(restore_err(e)),
             }
         }
         Ok(restored)

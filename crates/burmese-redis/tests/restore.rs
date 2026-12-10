@@ -276,6 +276,132 @@ async fn priority_is_clamped_and_defaults_like_kombu() {
     }
 }
 
+/// Writes to the watched `unacked` hash (an unrelated field) from another
+/// connection until stopped, like other workers' receives/acks. `pause` of `None`
+/// blasts pipelined writes back to back so nearly every `EXEC` aborts.
+fn hammer_unacked(
+    pause: Option<Duration>,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let h = tokio::spawn(async move {
+        let mut c = raw_conn().await;
+        let mut n = 0u64;
+        while !s.load(Ordering::Relaxed) {
+            match pause {
+                Some(p) => {
+                    let _: () = c.hset("unacked", "hammer", n).await.unwrap();
+                    tokio::time::sleep(p).await;
+                }
+                None => {
+                    let mut pipe = redis::pipe();
+                    for i in 0..200 {
+                        pipe.hset("unacked", "hammer", n + i).ignore();
+                    }
+                    let _: () = pipe.query_async(&mut c).await.unwrap();
+                }
+            }
+            n += 1;
+        }
+        let _: () = c.hdel("unacked", "hammer").await.unwrap();
+    });
+    (stop, h)
+}
+
+async fn stop_hammer(
+    h: (
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    ),
+) {
+    h.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.1.await.unwrap();
+}
+
+/// Ten stale tags, each received under a distinct delivery tag.
+async fn ten_stale(broker: &RedisBroker, c: &mut redis::aio::MultiplexedConnection) {
+    let add = fixture("messages/add.json");
+    for i in 0..10 {
+        let mut v: Value = serde_json::from_str(&add).unwrap();
+        v["properties"]["delivery_tag"] = format!("tag-{i}").into();
+        let tag = receive_one(broker, c, "celery", &v.to_string()).await;
+        make_stale(c, &tag).await;
+    }
+}
+
+/// A contended tag is skipped, not fatal: the sweep returns `Ok` and nothing is lost
+/// or duplicated.
+#[tokio::test]
+async fn contended_sweep_skips_tags_without_error() {
+    let (_g, broker, mut c) = setup().await;
+    ten_stale(&broker, &mut c).await;
+    let h = hammer_unacked(None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = broker.restore_visible().await;
+    stop_hammer(h).await;
+    let restored = r.expect("contention must not fail the sweep");
+    let queued = c.llen::<_, usize>("celery").await.unwrap();
+    let left = c.hlen::<_, usize>("unacked").await.unwrap();
+    assert_eq!(queued, restored, "pushed exactly the counted messages");
+    assert_eq!(
+        queued + left,
+        10,
+        "every message is queued or still unacked"
+    );
+    assert!(
+        !c.exists::<_, bool>("unacked_mutex").await.unwrap(),
+        "mutex released"
+    );
+}
+
+/// Under steady write load on `unacked`, repeated sweeps restore every stale tag
+/// exactly once.
+#[tokio::test]
+async fn sweep_under_write_load_restores_everything() {
+    let (_g, broker, mut c) = setup().await;
+    ten_stale(&broker, &mut c).await;
+    let h = hammer_unacked(Some(Duration::from_millis(1)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut total = 0;
+    while c.zcard::<_, usize>("unacked_index").await.unwrap() > 0 {
+        assert!(std::time::Instant::now() < deadline, "sweeps never drained");
+        total += broker.restore_visible().await.expect("sweep must not fail");
+    }
+    stop_hammer(h).await;
+    assert_eq!(total, 10);
+    assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 10);
+    assert_unacked_gone(&mut c).await;
+}
+
+/// `restore` (warm shutdown) retries without a cap like kombu's
+/// `client.transaction`: it succeeds once the contention lets up instead of
+/// leaving the message for the visibility timeout.
+#[tokio::test]
+async fn restore_retries_through_contention() {
+    let (_g, broker, mut c) = setup().await;
+    let broker = Arc::new(broker);
+    let add = fixture("messages/add.json");
+    let tag = receive_one(&broker, &mut c, "celery", &add).await;
+    let h = hammer_unacked(None);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = broker.clone();
+    let t = tag.clone();
+    let restoring = tokio::spawn(async move { b.restore(&t).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_hammer(h).await;
+    tokio::time::timeout(Duration::from_secs(5), restoring)
+        .await
+        .expect("restore must finish once contention stops")
+        .unwrap()
+        .expect("contention must not fail restore");
+    assert_eq!(list(&mut c, "celery").await, vec![with_redelivered(&add)]);
+    assert_unacked_gone(&mut c).await;
+}
+
 #[tokio::test]
 async fn concurrent_restores_push_once() {
     let (_g, b1, mut c) = setup().await;

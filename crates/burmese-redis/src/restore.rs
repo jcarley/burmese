@@ -20,8 +20,9 @@ pub(crate) const UNACKED_MUTEX: &str = "unacked_mutex";
 const UNACKED_MUTEX_EXPIRE_SECS: u64 = 300;
 /// kombu `restore_visible(num=10)`: tags restored per sweep.
 const SWEEP_BATCH: isize = 10;
-/// `EXEC` attempts before giving up on a tag that keeps changing under us.
-const TRANSACTION_ATTEMPTS: usize = 5;
+/// `EXEC` attempts per tag in a sweep before skipping it until the next sweep.
+/// `WATCH unacked` covers the whole hash, so any receive/ack by any worker aborts.
+pub(crate) const SWEEP_ATTEMPTS: usize = 5;
 /// kombu `virtual.Channel` `min_priority` / `max_priority` / `default_priority`.
 const MIN_PRIORITY: i64 = 0;
 const MAX_PRIORITY: i64 = 9;
@@ -39,8 +40,11 @@ return 0
 #[derive(Debug)]
 pub(crate) enum RestoreError {
     Redis(RedisError),
-    /// The record kept changing for [`TRANSACTION_ATTEMPTS`]; it was left in place.
-    Contended(String),
+    /// Every one of the allowed `EXEC`s aborted; the record was left in place.
+    Contended {
+        tag: String,
+        attempts: usize,
+    },
 }
 
 impl From<RedisError> for RestoreError {
@@ -53,9 +57,9 @@ impl std::fmt::Display for RestoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Redis(e) => write!(f, "redis: {e}"),
-            Self::Contended(tag) => write!(
+            Self::Contended { tag, attempts } => write!(
                 f,
-                "restore of {tag} aborted {TRANSACTION_ATTEMPTS} times by concurrent changes"
+                "restore of {tag} aborted {attempts} times by concurrent changes"
             ),
         }
     }
@@ -145,12 +149,19 @@ fn plan_push(tag: &str, record: &str, cfg: &RedisConfig) -> Option<(String, Stri
 
 /// kombu `QoS.restore_by_tag(tag, leftmost=False)` on a connection nothing else uses
 /// (`WATCH` state is per connection). Returns whether a message was pushed back.
+///
+/// `max_attempts: None` retries an aborted `EXEC` without a cap, like kombu's
+/// `client.transaction`: each abort means another client wrote, so it is not a
+/// livelock. `Some(n)` gives up with [`RestoreError::Contended`] after `n` aborts.
 pub(crate) async fn restore_by_tag(
     conn: &mut MultiplexedConnection,
     tag: &str,
     cfg: &RedisConfig,
+    max_attempts: Option<usize>,
 ) -> Result<bool, RestoreError> {
-    for _ in 0..TRANSACTION_ATTEMPTS {
+    let mut attempts = 0;
+    while max_attempts.is_none_or(|max| attempts < max) {
+        attempts += 1;
         let _: () = redis::cmd("WATCH").arg(UNACKED).query_async(conn).await?;
         let record: Option<String> = match conn.hget(UNACKED, tag).await {
             Ok(r) => r,
@@ -176,7 +187,10 @@ pub(crate) async fn restore_by_tag(
             return Ok(push.is_some());
         }
     }
-    Err(RestoreError::Contended(tag.to_string()))
+    Err(RestoreError::Contended {
+        tag: tag.to_string(),
+        attempts,
+    })
 }
 
 async fn unwatch(conn: &mut impl ConnectionLike) -> Result<(), RedisError> {
