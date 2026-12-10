@@ -122,6 +122,13 @@ def worker_config(args: argparse.Namespace, conf: Any) -> dict[str, Any]:
         "broker_url": conf.broker_url,
         "result_backend": conf.result_backend or None,
         "visibility_timeout": _seconds(transport.get("visibility_timeout")),
+        # Unset: Burmese's defaults (10 s response, 5 s connect), not redis-rs's
+        # 0.5 s / 1 s. The result backend's are Celery's (redis_socket_timeout
+        # defaults to 120 s).
+        "socket_timeout": _seconds(transport.get("socket_timeout")),
+        "socket_connect_timeout": _seconds(transport.get("socket_connect_timeout")),
+        "result_socket_timeout": _seconds(conf.redis_socket_timeout),
+        "result_socket_connect_timeout": _seconds(conf.redis_socket_connect_timeout),
         "result_expires": _seconds(conf.result_expires),
         "max_memory_per_child": conf.worker_max_memory_per_child,
         "max_tasks_per_child": conf.worker_max_tasks_per_child,

@@ -81,6 +81,18 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     if let Some(vt) = secs(opt(config, "visibility_timeout")?) {
         cfg.redis.visibility_timeout = vt;
     }
+    if let Some(t) = secs(opt(config, "socket_timeout")?) {
+        cfg.redis.socket_timeout = Some(t);
+    }
+    if let Some(t) = secs(opt(config, "socket_connect_timeout")?) {
+        cfg.redis.socket_connect_timeout = Some(t);
+    }
+    if let Some(t) = secs(opt(config, "result_socket_timeout")?) {
+        cfg.result_socket_timeout = Some(t);
+    }
+    if let Some(t) = secs(opt(config, "result_socket_connect_timeout")?) {
+        cfg.result_socket_connect_timeout = Some(t);
+    }
     if config.contains("result_expires")? {
         // Present but None/0: results are stored without a TTL, as in Celery.
         cfg.redis.result_expires = secs(opt(config, "result_expires")?);

@@ -91,6 +91,8 @@ async fn start(cfg: &WorkerConfig) -> Result<Started, WorkerError> {
         Some(url) => {
             let backend_cfg = RedisConfig {
                 url: url.clone(),
+                socket_timeout: cfg.result_socket_timeout,
+                socket_connect_timeout: cfg.result_socket_connect_timeout,
                 ..cfg.redis.clone()
             };
             Arc::new(

@@ -32,6 +32,11 @@ pub struct WorkerConfig {
     /// disables result storage, as Celery's `DisabledBackend` does; task
     /// states are still recorded in the broker's Redis.
     pub result_backend_url: Option<String>,
+    /// Celery `redis_socket_timeout` for the result backend (the broker's is
+    /// `redis.socket_timeout`).
+    pub result_socket_timeout: Option<Duration>,
+    /// Celery `redis_socket_connect_timeout` for the result backend.
+    pub result_socket_connect_timeout: Option<Duration>,
     pub restore_interval: Duration,
     /// `None` waits for running jobs without limit.
     pub shutdown_timeout: Option<Duration>,
@@ -54,6 +59,8 @@ impl WorkerConfig {
             hostname: default_hostname(),
             redis: burmese_redis::RedisConfig::default(),
             result_backend_url: None,
+            result_socket_timeout: Some(burmese_redis::DEFAULT_SOCKET_TIMEOUT),
+            result_socket_connect_timeout: Some(burmese_redis::DEFAULT_SOCKET_CONNECT_TIMEOUT),
             restore_interval: Duration::from_secs(10),
             shutdown_timeout: None,
             max_memory_per_child_kib: None,

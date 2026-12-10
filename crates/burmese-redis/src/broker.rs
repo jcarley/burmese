@@ -4,12 +4,13 @@
 //! queues: `BRPOP` in `_brpop_start` key order, the `unacked` / `unacked_index`
 //! ack-emulation records of `QoS.append`, and `_remove_from_indices` for ack.
 use crate::RedisConfig;
+use crate::client;
 use crate::keys::{UNACKED, UNACKED_INDEX, brpop_keys, queue_of_key};
 use crate::restore::{self, RestoreError};
 use async_trait::async_trait;
 use burmese_core::protocol::parse_envelope;
 use burmese_core::traits::{Broker, BrokerError, Delivery, DeliveryTag};
-use redis::aio::{ConnectionManager, ConnectionManagerConfig, MultiplexedConnection};
+use redis::aio::{ConnectionManager, MultiplexedConnection};
 use redis::{RedisError, Value as RValue};
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,10 +60,6 @@ enum BrpopError {
     Redis(RedisError),
     /// No reply within timeout + margin; the blocking connection was replaced.
     Deadline(Duration),
-}
-
-fn blocking_config() -> ConnectionManagerConfig {
-    ConnectionManagerConfig::new().set_response_timeout(None)
 }
 
 fn redis_err(e: RedisError) -> BrokerError {
@@ -131,13 +128,13 @@ fn rotate(cycle: &mut Vec<String>, last_used: &str) {
 
 impl RedisBroker {
     pub async fn connect(cfg: RedisConfig) -> Result<Self, BrokerError> {
-        let client = crate::client::open(&cfg.url).map_err(redis_err)?;
-        let conn = ConnectionManager::new(client.clone())
-            .await
-            .map_err(redis_err)?;
-        let blocking = ConnectionManager::new_with_config(client.clone(), blocking_config())
-            .await
-            .map_err(redis_err)?;
+        let (client, conn) = client::connect_manager(&cfg).await.map_err(redis_err)?;
+        let blocking = ConnectionManager::new_with_config(
+            client.clone(),
+            client::blocking_manager_config(&cfg),
+        )
+        .await
+        .map_err(redis_err)?;
         Ok(Self {
             cfg,
             conn,
@@ -171,9 +168,11 @@ impl RedisBroker {
             Err(_) => {
                 // Lazy: connecting now could stall on the same dead link; the next
                 // BRPOP connects (bounded by the connection timeout).
-                *conn =
-                    ConnectionManager::new_lazy_with_config(self.client.clone(), blocking_config())
-                        .map_err(BrpopError::Redis)?;
+                *conn = ConnectionManager::new_lazy_with_config(
+                    self.client.clone(),
+                    client::blocking_manager_config(&self.cfg),
+                )
+                .map_err(BrpopError::Redis)?;
                 Err(BrpopError::Deadline(deadline))
             }
         }
@@ -363,7 +362,7 @@ impl RedisBroker {
     /// and a silent reconnect would drop the `WATCH` and let `EXEC` run unguarded.
     async fn transaction_conn(&self) -> Result<MultiplexedConnection, BrokerError> {
         self.client
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(&client::connection_config(&self.cfg))
             .await
             .map_err(redis_err)
     }

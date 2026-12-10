@@ -29,7 +29,20 @@ pub struct RedisConfig {
     pub result_expires: Option<Duration>,
     /// TTL of Burmese's own task records.
     pub record_expires: Duration,
+    /// Response timeout of every command but `BRPOP` (kombu `socket_timeout`,
+    /// Celery `redis_socket_timeout` for the result backend). `None` waits forever.
+    pub socket_timeout: Option<Duration>,
+    /// Timeout of each connection attempt (kombu `socket_connect_timeout`,
+    /// Celery `redis_socket_connect_timeout`). `None` waits forever.
+    pub socket_connect_timeout: Option<Duration>,
 }
+
+/// Default [`RedisConfig::socket_timeout`]. redis-rs's own default (500 ms) is
+/// shorter than an ordinary stall (a BGSAVE fork, a failover, a slow TLS link),
+/// and a timeout there loses a popped message or leaves an acked one unacked.
+pub const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default [`RedisConfig::socket_connect_timeout`] (redis-rs's own is 1 s).
+pub const DEFAULT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Default for RedisConfig {
     fn default() -> Self {
@@ -40,6 +53,8 @@ impl Default for RedisConfig {
             sep: "\x06\x16".into(),
             result_expires: Some(Duration::from_secs(86400)),
             record_expires: Duration::from_secs(7 * 24 * 3600),
+            socket_timeout: Some(DEFAULT_SOCKET_TIMEOUT),
+            socket_connect_timeout: Some(DEFAULT_SOCKET_CONNECT_TIMEOUT),
         }
     }
 }

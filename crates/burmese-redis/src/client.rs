@@ -6,6 +6,9 @@
 //! `CERT_OPTIONAL` verify (optional is treated as required). Other `ssl_*`
 //! parameters (`ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile`, ...) aren't
 //! supported yet and are rejected rather than silently ignored.
+use crate::RedisConfig;
+use redis::AsyncConnectionConfig;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{ErrorKind, RedisError, RedisResult};
 use url::Url;
 
@@ -50,6 +53,38 @@ pub(crate) fn redis_url(raw: &str) -> RedisResult<String> {
 /// A redis-rs client for a Celery-style URL.
 pub(crate) fn open(raw: &str) -> RedisResult<redis::Client> {
     redis::Client::open(redis_url(raw)?.as_str())
+}
+
+// Every connection is configured here, from `RedisConfig`: redis-rs's own
+// defaults (500 ms response, 1 s connect) are too short for a stalling Redis.
+
+/// A [`ConnectionManager`] config with `cfg`'s timeouts.
+pub(crate) fn manager_config(cfg: &RedisConfig) -> ConnectionManagerConfig {
+    ConnectionManagerConfig::new()
+        .set_response_timeout(cfg.socket_timeout)
+        .set_connection_timeout(cfg.socket_connect_timeout)
+}
+
+/// For `BRPOP`: no response timeout (the caller bounds it with a deadline past
+/// the server-side timeout), `cfg`'s connect timeout.
+pub(crate) fn blocking_manager_config(cfg: &RedisConfig) -> ConnectionManagerConfig {
+    manager_config(cfg).set_response_timeout(None)
+}
+
+/// A dedicated connection's config with `cfg`'s timeouts.
+pub(crate) fn connection_config(cfg: &RedisConfig) -> AsyncConnectionConfig {
+    AsyncConnectionConfig::new()
+        .set_response_timeout(cfg.socket_timeout)
+        .set_connection_timeout(cfg.socket_connect_timeout)
+}
+
+/// The client for `cfg.url` and a [`ConnectionManager`] over it.
+pub(crate) async fn connect_manager(
+    cfg: &RedisConfig,
+) -> RedisResult<(redis::Client, ConnectionManager)> {
+    let client = open(&cfg.url)?;
+    let conn = ConnectionManager::new_with_config(client.clone(), manager_config(cfg)).await?;
+    Ok((client, conn))
 }
 
 #[cfg(test)]

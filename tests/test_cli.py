@@ -223,3 +223,28 @@ def test_temporary_log_removed():
     assert os.path.exists(path)
     stop_worker(proc)
     assert not os.path.exists(path)
+
+
+def _config(argv=(), **conf):
+    from celery import Celery
+
+    app = Celery("t", set_as_current=False)
+    app.conf.update(broker_url="redis://localhost:6379/0", **conf)
+    args = cli.build_parser().parse_args(["-A", "t", "worker", *argv])
+    return cli.worker_config(args, app.conf)
+
+
+def test_redis_timeouts_mapped_from_celery_config():
+    cfg = _config(
+        broker_transport_options={"socket_timeout": 7, "socket_connect_timeout": 3},
+        redis_socket_timeout=30,
+        redis_socket_connect_timeout=4,
+    )
+    assert cfg["socket_timeout"] == 7.0
+    assert cfg["socket_connect_timeout"] == 3.0
+    assert cfg["result_socket_timeout"] == 30.0
+    assert cfg["result_socket_connect_timeout"] == 4.0
+    # Unset broker timeouts fall back to Burmese's defaults in the supervisor.
+    cfg = _config()
+    assert cfg["socket_timeout"] is None and cfg["socket_connect_timeout"] is None
+    assert cfg["result_socket_timeout"] == 120.0  # Celery's default
