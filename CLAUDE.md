@@ -1,0 +1,36 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project goal
+
+Burmese is a Rust replacement for the Python background job runner [Celery](https://github.com/celery/celery) ([docs](https://docs.celeryq.dev/en/stable/getting-started/introduction.html)). It aims to be a **drop-in replacement**: Python users should be able to keep Celery's conventions and API (app objects, `@app.task` decorators, `.delay()` / `.apply_async()`, `AsyncResult`, configuration keys, worker CLI semantics) with Burmese doing the work underneath.
+
+- **Python integration** goes through [PyO3](https://github.com/pyo3/pyo3) ([guide](https://pyo3.rs/main/getting-started), [crate docs](https://pyo3.rs/main/doc/pyo3/)).
+- **Redis is the required message broker.** Burmese supports only Redis; there are no plans for RabbitMQ/AMQP, SQS, or other brokers. Even so, all broker access goes through an abstraction layer: core task, worker, and UI logic talk to that interface, and Redis-specific types and assumptions stay inside the Redis implementation.
+- **Redis is also the only result backend.** Task results are stored in Redis; Celery's other result backends (database/SQLAlchemy, Mongo, S3, etc.) are out of scope. Result storage sits behind its own abstraction, same rule as the broker.
+- When deciding behavior, defaults, naming, or message/wire formats, match Celery's documented behavior unless there's a deliberate, documented reason not to. Compatibility with Celery's task message protocol is what lets Burmese and Celery processes interoperate on the same broker.
+- **Burmese ships with a built-in web UI**, which Celery lacks (Celery users reach for the separate Flower project). It's inspired by [Sidekiq's Web UI](https://github.com/sidekiq/sidekiq/wiki/Monitoring) from the Ruby/Rails world, but built as a **Django admin module** (`burmese.contrib.django`, added to `INSTALLED_APPS`) using custom admin views, since task data lives in Redis rather than Django models. The UI is Django-only for now; non-Django Celery apps get no UI. It must read through the Python package → PyO3 → core abstractions, never by querying Redis directly.
+- **Scheduled (periodic) jobs are built in**: no separate beat process or django-celery-beat-style package. The scheduler runs inside workers with a Redis lock so each run fires exactly once, schedules live in Redis, and they're editable at runtime from the admin module. Celery's `beat_schedule` config is accepted as input.
+- The feature roadmap and iteration order live in `docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md`.
+
+## Current state
+
+The repository is an early skeleton: a Cargo workspace (`resolver = "3"`, edition 2024) with one placeholder binary crate, `crates/app`. New crates go under `crates/` and must be added to `members` in the root `Cargo.toml`. No PyO3/maturin build, Redis dependency, or test suite exists yet. Update this file as those pieces land.
+
+## Commands
+
+```sh
+cargo build                          # build the whole workspace
+cargo run -p app                     # run the app binary
+cargo test                           # run all tests in the workspace
+cargo test -p <crate>                # tests for one crate
+cargo test -p <crate> <test_name>    # run a single test (substring match on test path)
+cargo test -- --nocapture            # show println! output from tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all
+
+make up                              # start Redis for tests (localhost:6379), waits for healthy
+make status                          # docker compose ps
+make stop | make down | make cleanup # stop / remove containers / also remove volumes + orphans
+```
