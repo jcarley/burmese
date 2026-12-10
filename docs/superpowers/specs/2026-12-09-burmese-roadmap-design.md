@@ -210,4 +210,4 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - The IPC between the supervisor and the Python child processes.
 - Burmese's own Redis key schema for dashboard records and the worker registry, and the retention defaults (must not collide with Celery/kombu keys).
 - Admin look and feel (stock Django admin styling is fine).
-- What to do with messages the worker can't handle yet (non-JSON content type, unknown task name, canvas `embed` before iteration 6). Default to Celery's behavior where it has one: for an unknown task, log, ack and drop. Otherwise log clearly and never loop on redelivery.
+- What to do with messages the worker can't handle yet (non-JSON content type, unknown task name, canvas `embed` before iteration 6). Default to Celery's behavior where it has one: for an unknown task, log, ack and store `FAILURE` (`NotRegistered`), as Celery 5.7's `on_unknown_task` does. Otherwise log clearly and never loop on redelivery.

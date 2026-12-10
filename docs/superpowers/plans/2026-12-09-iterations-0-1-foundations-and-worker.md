@@ -11,7 +11,7 @@
 - **Python side.** The worker starts from the `burmese` Python package (`burmese -A proj worker`). The package imports the user's Celery app for config, then calls into Rust (`burmese._native.run_worker`) with the GIL released. Children import the same app and run the task functions with Celery's request context and Task hooks.
 
 **Tech Stack:**
-- Rust: edition 2024, tokio, `redis` crate (tokio + connection-manager), serde/serde_json, base64, uuid, chrono, thiserror, async-trait, tracing.
+- Rust: edition 2024, tokio, tokio-util (`CancellationToken`), `redis` crate (tokio + connection-manager), serde/serde_json, base64, uuid, chrono, thiserror, async-trait, tracing.
 - Python bridge: pyo3 (abi3-py310) built with maturin; uv for the Python environment.
 - Python libraries: pytest, Django ≥5.0, Celery ≥5.3 (test app and fixtures).
 
@@ -134,6 +134,7 @@ def test_native_module_imports():
   - `noisy()`: prints 10k lines to stdout and stderr, then returns `"quiet"`.
   - `die()`: `os._exit(1)`.
   - `unencodable()`: returns `{1, 2}`.
+  - `count_users()`: returns `User.objects.count()`, which touches the ORM (run `migrate` in the session fixture).
   - `hooked(x)`: `base=HookedTask`. `HookedTask` overrides `before_start`, `on_success`, `on_failure`, `on_retry` and `after_return`. Each hook does `RPUSH testapp:hooks:<task_id> <hook name>` on the test Redis (via `redis.Redis.from_url(settings.CELERY_BROKER_URL)`).
 - Settings: `CELERY_BROKER_URL` and `CELERY_RESULT_BACKEND` both come from env `BURMESE_TEST_REDIS_URL`, default `redis://localhost:6379/15`.
   - `proj/celery.py` is the standard Django setup: `app = Celery("proj")`, `config_from_object("django.conf:settings", namespace="CELERY")`, `autodiscover_tasks()`.
@@ -165,6 +166,27 @@ def test_always_retry_ends_in_failure(django_app, celery_worker):
     with pytest.raises(RuntimeError, match="nope"):
         always_retry.delay().get(timeout=20)
 
+def test_unknown_task_fails(django_app, celery_worker):
+    with pytest.raises(Exception) as ei: django_app.send_task("nope.missing").get(timeout=10)
+    assert type(ei.value).__name__ == "NotRegistered"
+
+def test_expired_is_revoked(django_app, celery_worker):
+    r = add.apply_async((1, 1), expires=datetime.now(UTC) - timedelta(seconds=1))
+    with pytest.raises(Exception) as ei: r.get(timeout=10)
+    assert r.state == "REVOKED"
+
+def test_die_reports_worker_lost(django_app, celery_worker):
+    with pytest.raises(Exception) as ei: die.delay().get(timeout=15)
+    assert type(ei.value).__name__ == "WorkerLostError"
+    assert add.delay(1, 1).get(timeout=10) == 2
+
+def test_unencodable_fails_cleanly(django_app, celery_worker):
+    with pytest.raises(Exception) as ei: unencodable.delay().get(timeout=10)
+    assert type(ei.value).__name__ == "EncodeError"
+
+def test_orm_task(django_app, celery_worker):
+    assert count_users.delay().get(timeout=10) == 0
+
 def test_hooks_fire(django_app, celery_worker, redis_client):
     r = hooked.delay(1); r.get(timeout=10)
     assert redis_client.lrange(f"testapp:hooks:{r.id}", 0, -1) == [b"before_start", b"on_success", b"after_return"]
@@ -173,7 +195,7 @@ def test_hooks_fire(django_app, celery_worker, redis_client):
   The `celery_worker` fixture lives in `conftest.py`: it starts the worker with `start_celery_worker` and stops it on teardown.
 - [ ] **Step 2: Run `uv run pytest tests/test_celery_baseline.py`.** Expected: FAIL (`testapps` missing).
 - [ ] **Step 3: Create the Django project, tasks, settings and harness** with the interfaces above. Keep `INSTALLED_APPS` minimal: contrib admin/auth/contenttypes/sessions/messages/staticfiles plus `sampleapp`, on SQLite.
-- [ ] **Step 4: Run `make up && uv run pytest tests/test_celery_baseline.py -v`.** Expected: 5 passed.
+- [ ] **Step 4: Run `make up && uv run pytest tests/test_celery_baseline.py -v`.** Expected: 10 passed. If real Celery disagrees with an assertion here (e.g., the exception type name), real Celery is the oracle: fix the test, and record the actual behavior for the Burmese tasks that reference it.
 - [ ] **Step 5: Commit:** `test: django test app on real celery + worker harness`.
 
 ### Task 3: Golden fixture capture from real Celery (5.3 and 5.7)
@@ -194,7 +216,9 @@ def test_hooks_fire(django_app, celery_worker, redis_client):
 | `expires` | `add.apply_async((1, 1), expires=60)` | message only |
 | `priority` | `add.apply_async((1, 1), priority=6)` | message (captured from the `celery\x06\x166` list) |
 | `types` | `echo.delay({"dt": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), "d": Decimal("1.50"), "u": UUID(int=1), "s": "ünïcødé 🐍"})` | message, result |
-| `retry` | `always_retry.delay()` | the republished retry message from the worker; the RETRY state, read between attempts by polling the key; the final FAILURE |
+| `retry` | `always_retry.delay()` | the republished retry message (a live worker pops it at once, so read it from the `unacked` hash during the 1s countdown); the RETRY state, read between attempts by polling the key; the final FAILURE |
+| `revoked` | `add.apply_async((1, 1), expires=datetime.now(UTC) - timedelta(seconds=1))` | result (REVOKED) |
+| `unknown` | `app.send_task("nope.missing")` | result (FAILURE NotRegistered) |
 | `unacked` | `HGET unacked <tag>` while a Celery worker holds the `countdown` message | unacked entry |
 
 - `make fixtures` runs the script twice: in a uv env with `celery==5.3.6`, then with the latest `celery>=5.7,<5.8`. Each run writes to the matching directory. `pip freeze | grep -iE 'celery|kombu'` goes into `fixtures/celery-X/VERSIONS.txt`.
@@ -380,15 +404,18 @@ pub(crate) fn queue_for_priority(queue: &str, pri: u8, cfg: &RedisConfig) -> Str
 ```
 
 - `receive`:
-  - `BRPOP` over every queue's priority keys, in step order with queue-major ordering (`q0p0, q0p3, …, q1p0, …`). Rotate the queue order after each successful pop (round robin).
+  - `BRPOP` over every queue's priority keys, in **priority-major** order exactly as kombu's `_brpop_start`: `[q_for_pri(q, p) for p in steps for q in queues]`, i.e. `q0p0, q1p0, q0p3, q1p3, …`. Rotate the queue list after each successful pop (round robin, like kombu's `_queue_cycle`).
   - On a pop, write the unacked record with `ZADD unacked_index <now> <tag>` and `HSET unacked <tag> json([raw_payload, exchange, routing_key])`, where the tag is `properties.delivery_tag`.
   - Parse after recording. If parsing fails: ack (remove the unacked entry), log at `error` with the task id if known, and return `Ok(None)`. A poison message must never loop.
 - `ack`: `ZREM unacked_index <tag>` plus `HDEL unacked <tag>`, in one pipeline.
+- Keep pop-and-record inside one internal function (`async fn pop_and_record(&self, keys) -> Result<Option<(String /*queue*/, Value /*payload*/)>>`). kombu `main`'s atomic Lua pop can then replace it without touching anything else.
 - Use `redis::aio::ConnectionManager` for automatic reconnect. Use a dedicated connection for blocking `BRPOP` so it doesn't block other commands.
 
 - [ ] **Step 1: Write failing integration tests** against `BURMESE_TEST_REDIS_URL` (default db 15; `FLUSHDB` per test; serialize tests with a mutex):
   - `receive_records_unacked_like_kombu`: LPUSH the 5.7 add fixture to `celery` and receive it. `HGET unacked <tag>` parses to `[payload, "", "celery"]`, where `payload` equals the pushed JSON. `ZSCORE unacked_index <tag>` is within 2s of now.
   - `ack_clears_unacked`.
+  - `brpop_key_order_matches_kombu`: with queues `[a, b]`, the key list is `[a, b, a\x06\x163, b\x06\x163, a\x06\x166, b\x06\x166, a\x06\x169, b\x06\x169]` (unit test on the key builder).
+  - `unacked_value_matches_fixture`: the `HSET` value has the same shape as the captured `unacked.json`: a JSON array whose first element is the payload as a nested object, not a JSON string.
   - `priority_zero_wins`: push the priority-6 fixture to `celery\x06\x166`, then add to `celery`. The first receive returns add.
   - `receive_times_out_with_none`: empty queues with a 1s timeout give `Ok(None)`.
   - `poison_message_is_dropped_not_looped`: LPUSH `"not json"`. Receive gives `Ok(None)`, `HLEN unacked == 0`, and the queue is empty.
@@ -488,6 +515,7 @@ pub(crate) fn queue_for_priority(queue: &str, pri: u8, cfg: &RedisConfig) -> Str
     6. Other exceptions: state FAILURE, call `on_failure(exc, id, args, kwargs, einfo)` with `billiard.einfo.ExceptionInfo()`.
     7. Always call `after_return(state, retval_or_exc, id, args, kwargs, einfo)`, then `pop_request()` and pop the stack.
     8. If a hook raises, log it and leave the outcome alone.
+    9. If Django is configured, call `django.db.close_old_connections()` before and after each job. Celery's Django fixup does this through `task_prerun`/`task_postrun`, which approach B doesn't run.
   - `exc_message` is `list(exc.args)`, made JSON-safe with `_native.dumps`, falling back to `[repr(a)]`.
 - Produces `python -m burmese._child --app SPEC --socket PATH`:
   - Connects to the Unix socket and sends `{"type": "hello", "pid": int, "tasks": sorted(app.tasks)}`.
@@ -536,15 +564,16 @@ pub enum OutcomeState { Success, Failure, Retry }
 pub struct Outcome { pub id: String, pub state: OutcomeState, pub result: Value, pub exception: Option<ExceptionInfo>, pub traceback: Option<String> }
 #[async_trait] pub trait Executor: Send + Sync {
     fn registered(&self) -> &HashSet<String>;        // task names reported by the children's hello
-    async fn acquire(&self) -> Slot;                 // waits for an idle child (back-pressure for the consumer)
+    async fn acquire(&self) -> Box<dyn Slot>;        // waits for an idle child (back-pressure for the consumer)
 }
-pub struct Slot; impl Slot { pub async fn run(self, job: Job) -> Outcome }
+#[async_trait] pub trait Slot: Send { async fn run(self: Box<Self>, job: Job) -> Outcome; }   // ProcessPool's slot wraps one child
 pub struct ProcessPool; impl ProcessPool { pub async fn start(cfg: &WorkerConfig) -> Result<Self, PoolError>; pub async fn shutdown(&self, timeout: Option<Duration>) } // impl Executor
 ```
 
 - The pool listens on a temp Unix socket. It spawns `cfg.concurrency` × `python -m burmese._child --app <app> --socket <path>` with `cwd = cfg.cwd`. Each child inherits stdout/stderr, so task prints appear in the worker log.
 - It waits for every hello and fails `start` if any child exits before saying hello. Report that child's exit code and the last stderr lines in `PoolError`.
-- If a child dies (EOF on its socket) while running a job, `Slot::run` returns `Failure` with `ExceptionInfo{exc_type: "WorkerLostError", exc_message: ["Worker exited prematurely: exitcode N."], exc_module: "billiard.exceptions"}`. The pool then spawns a replacement.
+- If a child dies (EOF on its socket) while running a job, `Slot::run` on that child's slot returns `Failure` with `ExceptionInfo{exc_type: "WorkerLostError", exc_message: ["Worker exited prematurely: exitcode N."], exc_module: "billiard.exceptions"}`. The pool then spawns a replacement.
+- Children ignore SIGINT (`signal.signal(SIGINT, SIG_IGN)` first thing in `burmese._child.__main__`). A Ctrl-C in a terminal goes to the whole process group, and only the supervisor may decide shutdown. Shutdown closes the child's socket; the child exits on EOF once its current job is done.
 - Use `tokio::process` and `tokio::net::UnixListener`.
 
 - [ ] **Step 1: Write failing tests** (gated on `BURMESE_PY`, with cwd `testapps/django_app` and app `proj`):
@@ -576,7 +605,7 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
 
 - Per delivery, in order:
   1. Record `Received` with name, queue, `argsrepr`/`kwargsrepr` (from the headers, else JSON-truncated to 200 chars) and retries.
-  2. If the task name isn't in `executor.registered()`: log at `error` "Received unregistered task of type X", ack, and stop. Store no result (Celery's behavior).
+  2. If the task name isn't in `executor.registered()`: log at `error` "Received unregistered task of type X", ack, store `ResultMeta::failure` with `ExceptionInfo{exc_type: "NotRegistered", exc_message: [name], exc_module: "celery.exceptions"}`, record `Failed`, and stop. This matches Celery 5.7's `on_unknown_task` (reject, then `mark_as_failure(NotRegistered(name))`).
   3. If `expires` is in the past: ack, store `ResultMeta::revoked`, record `Revoked`, and stop.
   4. If `eta` is in the future: hold it in memory on a tokio timer and leave it unacked. When the timer fires, re-check `expires` and continue.
   5. If `embed.has_workflow()`: log at `warn` "task X carries callbacks/chain/chord; workflows are not supported until iteration 6 and will not be followed".
@@ -594,11 +623,11 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
   - Wait for running jobs (up to `shutdown_timeout`, default unlimited), then return.
 - Broker errors: log, back off 1s, retry. Never exit the loop on transient errors.
 
-- [ ] **Step 1: Write failing tests** with `MemoryBroker`, `MemoryBackend`, `MemoryStateStore` and a `FakeExecutor` that returns scripted outcomes:
+- [ ] **Step 1: Write failing tests** with `MemoryBroker`, `MemoryBackend`, `MemoryStateStore` and a `FakeExecutor` (with its own `FakeSlot: Slot`) that returns scripted outcomes:
   - `success_path_acks_records_and_stores`: unacked 0, stored SUCCESS 5, record state Success with started_at set.
   - `failure_path_stores_failure`.
   - `retry_path_stores_retry_state`.
-  - `unregistered_task_acked_no_result`.
+  - `unregistered_task_acked_and_fails_not_registered`.
   - `expired_task_is_revoked_without_running`: FakeExecutor run count 0.
   - `eta_task_held_then_run`: eta = now + 300ms. It isn't acked before the eta, then runs; use `tokio::time::pause` / `advance`.
   - `shutdown_restores_eta_held`: eta = now + 1h, then cancel. `MemoryBroker.queue_len("celery") == 1`, unacked 0.
@@ -631,6 +660,7 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
 - [ ] **Step 1: Write failing tests** in `tests/test_cli.py`:
   - `test_rejects_non_redis_broker`: env override `BURMESE_TEST_REDIS_URL=amqp://x` and a non-zero exit with "only Redis" in stderr.
   - `test_worker_starts_and_runs_add`: `start_burmese_worker()`, then `add.delay(2,3).get(timeout=15) == 5`.
+  - `test_ctrl_c_lets_running_task_finish`: start `sleep_for(3)`. Once it's running, `os.killpg(proc.pid, SIGINT)` (start the worker with `start_new_session=True`). The task still completes with SUCCESS, and the worker exits 0.
   - `test_sigterm_warm_shutdown_requeues_eta`: send `add.apply_async((1,1), countdown=3600)`, wait until `HLEN unacked == 1`, SIGTERM, process exits 0 within 10s. Then `LLEN celery == 1` and `HLEN unacked == 0`.
 - [ ] **Step 2: Run** `uv run pytest tests/test_cli.py`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
@@ -651,8 +681,6 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job;    // request = the Task 
 - [ ] **Step 1: Write failing tests** in `tests/test_e2e_interop.py`, each against a Burmese worker:
   - `test_types_roundtrip`: `echo.delay(<the types fixture value + 1 MiB unicode string>).get() == value`.
   - `test_noisy_task_does_not_break_ipc`: `noisy.delay().get(timeout=15) == "quiet"`, then `add` still works.
-  - `test_die_reports_worker_lost`: `die.delay().get()` raises an exception whose type name is `WorkerLostError`. Then `add` works.
-  - `test_unencodable_fails_cleanly`: raises `EncodeError`, and the worker stays alive.
   - `test_dashboard_records_lifecycle`: after `retry_then_succeed` completes, `HGETALL burmese:task:<id>` has state `SUCCESS` and retries `2`.
   - `test_mixed_fleet_exactly_once`: start one Celery worker and one Burmese worker (each `-c 2`). Send 200 `add(i, i)`; every `.get()` returns `2*i`. Each task ran exactly once: the result keys plus `burmese:task:*` records cover all 200, and the Celery worker's log or the hooks counter shows no duplicates. Use `hooked` with `RPUSH` counts and assert each id has exactly one `before_start`.
   - `test_restore_after_burmese_crash`: SIGKILL a Burmese worker while it holds an ETA (countdown 2s) message, then rewrite its `unacked_index` score to `now-3601`. A newly started Burmese worker, or a Celery worker (parametrize both), runs it.
