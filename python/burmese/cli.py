@@ -66,7 +66,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _expand_hostname(name: str) -> str:
-    """Celery's node-name expansions: %h (host), %n (name part), %d (domain)."""
+    """Celery's node name: ``foo`` means ``celery@foo``, and %h (host),
+    %n (name part) and %d (domain) are expanded."""
+    if "@" not in name:
+        name = f"celery@{name}"
     host = socket.gethostname()
     shortname, _, domain = host.partition(".")
     return name.replace("%h", host).replace("%n", shortname).replace("%d", domain)
@@ -81,14 +84,20 @@ def _seconds(value: Any) -> float | None:
 
 
 def _check_redis(kind: str, url: Any) -> str | None:
-    """An error message unless ``url`` is a Redis URL (credentials never shown)."""
-    if isinstance(url, str) and url.startswith(REDIS_SCHEMES):
+    """An error message unless ``url`` is a Redis URL.
+
+    Only the scheme is ever echoed, never the rest (it may hold credentials).
+    Unix-socket (``redis+socket://``, ``unix://``) and failover (``;``-joined)
+    forms aren't supported.
+    """
+    if isinstance(url, str) and url.startswith(REDIS_SCHEMES) and ";" not in url:
         return None
     if not url:
         got = f"no {'broker_url' if kind == 'brokers' else 'result_backend'} set"
+    elif isinstance(url, str) and "://" in url:
+        got = f"{url.split('://', 1)[0]}://…"
     else:
-        scheme = str(url).split("://", 1)[0]
-        got = f"{scheme}://…"
+        got = "an invalid URL"
     return f"Burmese supports only Redis {kind}; got {got}"
 
 
@@ -111,7 +120,7 @@ def worker_config(args: argparse.Namespace, conf: Any) -> dict[str, Any]:
         "queues": queues,
         "hostname": _expand_hostname(args.hostname) if args.hostname else None,
         "broker_url": conf.broker_url,
-        "result_backend": conf.result_backend,
+        "result_backend": conf.result_backend or None,
         "visibility_timeout": _seconds(transport.get("visibility_timeout")),
         "result_expires": _seconds(conf.result_expires),
         "max_memory_per_child": conf.worker_max_memory_per_child,
@@ -134,24 +143,33 @@ def run_worker(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 130
     conf = app.conf
-    for kind, url in (("brokers", conf.broker_url), ("result backends", conf.result_backend)):
+    checks = [("brokers", conf.broker_url)]
+    if conf.result_backend:  # unset: results aren't stored (Celery's DisabledBackend)
+        checks.append(("result backends", conf.result_backend))
+    for kind, url in checks:
         error = _check_redis(kind, url)
         if error:
             print(f"error: {error}", file=sys.stderr)
             return 1
-    config = worker_config(args, conf)
+    try:
+        config = worker_config(args, conf)
+    except (TypeError, ValueError) as e:
+        print(f"error: invalid configuration: {e}", file=sys.stderr)
+        return 1
 
     # The Rust supervisor handles SIGINT/SIGTERM itself (first: warm shutdown,
     # second: cold). Python's own SIGINT handler would still be called after
     # Rust's (tokio chains to a previously installed C handler) and raise
     # KeyboardInterrupt once run_worker returns. SIG_IGN is never chained, so
     # Ctrl-C reaches only the Rust handler and ends in a clean exit.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         _native.run_worker(config)
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGINT, previous)
     return 0
 
 

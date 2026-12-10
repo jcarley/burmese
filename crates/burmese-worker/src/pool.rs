@@ -913,14 +913,17 @@ fn child_command(inner: &Inner, args: &[String]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Children ignore SIGINT from the moment they exist: a terminal's Ctrl-C
-    // reaches the whole process group, and only the supervisor decides when to
-    // shut down. SIG_IGN survives exec, so this also covers the interpreter's
-    // startup, before `burmese._child` sets SIG_IGN itself.
+    // Children ignore SIGINT and SIGTERM from the moment they exist: a
+    // terminal's Ctrl-C, systemd's KillMode=control-group, `tini -g` or
+    // `kill -TERM -<pgid>` reach the whole process group, and only the
+    // supervisor decides how to shut down (it stops children by draining,
+    // closing their socket, or SIGKILL). SIG_IGN survives exec, so this also
+    // covers the interpreter's startup, before `burmese._child` sets it itself.
     // SAFETY: signal(2) is async-signal-safe, and nothing else runs in the hook.
     unsafe {
         cmd.pre_exec(|| {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
             Ok(())
         });
     }

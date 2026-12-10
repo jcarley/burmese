@@ -10,7 +10,8 @@
 //! - **Second signal (cold):** the zygote and workers are killed at once. Jobs in
 //!   flight resolve as `WorkerLostError` and are stored; messages still unacked
 //!   are left for the visibility-timeout sweep. [`run`] returns
-//!   [`WorkerError::ColdShutdown`].
+//!   [`WorkerError::ColdShutdown`]. A second signal after every task is done
+//!   (while the idle pool is stopping) just kills the pool; `run` returns `Ok`.
 //!
 //! The consumer's `run` future is never dropped early (that would lose the
 //! outcomes of running jobs); it is always awaited to completion.
@@ -18,6 +19,7 @@ use crate::config::{StartMethod, WorkerConfig};
 use crate::consumer::Consumer;
 use crate::error::WorkerError;
 use crate::pool::{Executor, ProcessPool};
+use burmese_core::disabled::DisabledBackend;
 use burmese_core::traits::{Broker, ResultBackend, TaskStateStore};
 use burmese_redis::{RedisBroker, RedisConfig, RedisResultBackend, RedisStateStore};
 use std::sync::Arc;
@@ -82,29 +84,50 @@ struct Started {
 }
 
 async fn start(cfg: &WorkerConfig) -> Result<Started, WorkerError> {
-    let backend_cfg = RedisConfig {
-        url: cfg
-            .result_backend_url
-            .clone()
-            .unwrap_or_else(|| cfg.redis.url.clone()),
-        ..cfg.redis.clone()
-    };
     let broker = RedisBroker::connect(cfg.redis.clone())
         .await
         .map_err(|e| WorkerError::Other(format!("could not connect to the broker: {e}")))?;
-    let backend = RedisResultBackend::connect(backend_cfg)
-        .await
-        .map_err(|e| WorkerError::Other(format!("could not connect to the result backend: {e}")))?;
+    let backend: Arc<dyn ResultBackend> = match &cfg.result_backend_url {
+        Some(url) => {
+            let backend_cfg = RedisConfig {
+                url: url.clone(),
+                ..cfg.redis.clone()
+            };
+            Arc::new(
+                RedisResultBackend::connect(backend_cfg)
+                    .await
+                    .map_err(|e| {
+                        WorkerError::Other(format!("could not connect to the result backend: {e}"))
+                    })?,
+            )
+        }
+        None => {
+            tracing::warn!("no result_backend configured; task results will not be stored");
+            Arc::new(DisabledBackend)
+        }
+    };
     let store = RedisStateStore::connect(cfg.redis.clone())
         .await
         .map_err(|e| WorkerError::Other(format!("could not connect to the broker: {e}")))?;
     let pool = ProcessPool::start(cfg).await?;
     Ok(Started {
         broker: Arc::new(broker),
-        backend: Arc::new(backend),
+        backend,
         store: Arc::new(store),
         pool: Arc::new(pool),
     })
+}
+
+/// Log target that is always enabled (see `burmese-py`'s logging setup), so
+/// the banner and the readiness line show at any `-l` level.
+pub const BANNER_TARGET: &str = "burmese::banner";
+
+/// Registered tasks, not counting Celery's built-in `celery.*` tasks.
+pub fn user_task_count<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    names
+        .into_iter()
+        .filter(|n| !n.starts_with("celery."))
+        .count()
 }
 
 /// The startup banner, one line per item.
@@ -165,15 +188,16 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
         pool,
     } = started;
 
-    for line in banner(&cfg, pool.memory_limit_kib(), pool.registered().len()) {
-        tracing::info!("{line}");
+    let tasks = user_task_count(pool.registered());
+    for line in banner(&cfg, pool.memory_limit_kib(), tasks) {
+        tracing::info!(target: BANNER_TARGET, "{line}");
     }
 
     let token = CancellationToken::new();
     let executor: Arc<dyn Executor> = pool.clone();
     let consumer = Consumer::new(broker, backend, store, executor, &cfg);
     let mut cold = false;
-    tracing::info!("{} ready.", cfg.hostname);
+    tracing::info!(target: BANNER_TARGET, "{} ready.", cfg.hostname);
     {
         let run = consumer.run(token.clone());
         tokio::pin!(run);
@@ -196,32 +220,30 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
     }
 
     if !cold {
+        tracing::info!("no tasks running; stopping worker processes");
         let shutdown = tokio::time::timeout(POOL_SHUTDOWN_HARD, pool.shutdown(Some(POOL_SHUTDOWN)));
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                r = &mut shutdown => {
-                    if r.is_err() {
-                        tracing::warn!("worker processes did not stop in time; killing them");
-                        pool.kill();
-                    }
-                    break;
+        tokio::select! {
+            r = shutdown => {
+                if r.is_err() {
+                    tracing::warn!("worker processes did not stop in time; killing them");
+                    pool.kill();
                 }
-                name = signals.recv() => {
-                    on_signal(name, &token, &pool, &mut cold);
-                    if cold {
-                        break;
-                    }
-                }
+            }
+            name = signals.recv() => {
+                // Every task is done by now: nothing is lost by killing.
+                tracing::warn!(
+                    "{name} received again: no tasks running; killing the idle worker processes"
+                );
+                pool.kill();
             }
         }
     }
 
     if cold {
-        tracing::warn!("{} stopped (cold shutdown)", cfg.hostname);
+        tracing::warn!(target: BANNER_TARGET, "{} stopped (cold shutdown)", cfg.hostname);
         Err(WorkerError::ColdShutdown)
     } else {
-        tracing::info!("{} stopped.", cfg.hostname);
+        tracing::info!(target: BANNER_TARGET, "{} stopped.", cfg.hostname);
         Ok(())
     }
 }
@@ -254,5 +276,18 @@ mod tests {
         let text = banner(&cfg, Some(204_800), 1).join("\n");
         assert!(text.contains("204800 KiB per process"), "{text}");
         assert!(text.contains("start method: spawn"), "{text}");
+    }
+
+    #[test]
+    fn user_task_count_skips_celery_builtins() {
+        let names: Vec<String> = [
+            "celery.chord_unlock",
+            "celery.backend_cleanup",
+            "proj.add",
+            "x",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(user_task_count(&names), 2);
     }
 }

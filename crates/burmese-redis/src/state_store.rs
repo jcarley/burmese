@@ -120,7 +120,7 @@ fn parse_exception(raw: &str) -> Result<ExceptionInfo, StoreError> {
 
 impl RedisStateStore {
     pub async fn connect(cfg: RedisConfig) -> Result<Self, StoreError> {
-        let client = redis::Client::open(cfg.url.as_str()).map_err(redis_err)?;
+        let client = crate::client::open(&cfg.url).map_err(redis_err)?;
         let conn = ConnectionManager::new(client).await.map_err(redis_err)?;
         Ok(Self {
             cfg,

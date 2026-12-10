@@ -43,4 +43,9 @@ STATIC_URL = "static/"
 
 _REDIS_URL = os.environ.get("BURMESE_TEST_REDIS_URL", "redis://localhost:6379/15")
 CELERY_BROKER_URL = _REDIS_URL
-CELERY_RESULT_BACKEND = _REDIS_URL
+# Tests set BURMESE_TEST_RESULT_BACKEND="" to run without a result backend.
+CELERY_RESULT_BACKEND = os.environ.get("BURMESE_TEST_RESULT_BACKEND", _REDIS_URL) or None
+if "BURMESE_TEST_VISIBILITY_TIMEOUT" in os.environ:
+    CELERY_BROKER_TRANSPORT_OPTIONS = {
+        "visibility_timeout": os.environ["BURMESE_TEST_VISIBILITY_TIMEOUT"]
+    }

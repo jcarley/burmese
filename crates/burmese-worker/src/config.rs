@@ -28,7 +28,9 @@ pub struct WorkerConfig {
     pub hostname: String,
     /// Broker settings; the task-state store uses this Redis too.
     pub redis: burmese_redis::RedisConfig,
-    /// Celery `result_backend` URL when it differs from the broker's.
+    /// Celery `result_backend` URL (may differ from the broker's). `None`
+    /// disables result storage, as Celery's `DisabledBackend` does; task
+    /// states are still recorded in the broker's Redis.
     pub result_backend_url: Option<String>,
     pub restore_interval: Duration,
     /// `None` waits for running jobs without limit.

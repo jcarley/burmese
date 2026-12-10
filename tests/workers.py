@@ -46,14 +46,19 @@ def start_celery_worker(concurrency=2, log_path=None):
     return _spawn(cmd, log_path)
 
 
-def start_burmese_worker(concurrency=2, extra_args=(), log_path=None, ready_timeout=30):
+def start_burmese_worker(
+    concurrency=2, extra_args=(), log_path=None, ready_timeout=30, extra_env=None
+):
     """Run `burmese -A proj worker [-c N] ...` and wait until it logs ``ready.``.
 
     ``concurrency=None`` leaves out ``-c`` (so ``--processes``/``--threads``
-    aren't capped). The worker runs in its own session, so its pool children
+    aren't capped). ``extra_env`` is added to the worker's environment only.
+    Without ``log_path`` a temporary log is used and removed by
+    :func:`stop_worker`. The worker runs in its own session, so its pool children
     share its process group (``os.killpg(proc.pid, ...)`` reaches them all).
     """
-    if log_path is None:
+    tmp_log = log_path is None
+    if tmp_log:
         fd, log_path = tempfile.mkstemp(prefix="burmese-worker-", suffix=".log")
         os.close(fd)
     log_path = Path(log_path)
@@ -67,8 +72,10 @@ def start_burmese_worker(concurrency=2, extra_args=(), log_path=None, ready_time
             "BURMESE_TEST_REDIS_URL", "redis://localhost:6379/15"
         ),
         "DJANGO_SETTINGS_MODULE": "proj.settings",
+        **(extra_env or {}),
     }
     proc = _spawn(cmd, log_path, env=env)
+    proc.burmese_tmp_log = log_path if tmp_log else None
 
     def ready():
         if proc.poll() is not None:
@@ -97,3 +104,6 @@ def stop_worker(proc, timeout=10):
     except (ProcessLookupError, PermissionError):
         pass
     proc.wait()
+    tmp_log = getattr(proc, "burmese_tmp_log", None)
+    if tmp_log:
+        Path(tmp_log).unlink(missing_ok=True)

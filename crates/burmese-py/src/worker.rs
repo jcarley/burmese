@@ -93,9 +93,18 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     Ok(cfg)
 }
 
+/// `level` (or `RUST_LOG`), with the banner and readiness lines always on.
+fn filter_for(level: &str, env: Option<EnvFilter>) -> EnvFilter {
+    let banner = format!("{}=info", burmese_worker::run::BANNER_TARGET)
+        .parse()
+        .expect("valid directive");
+    env.unwrap_or_else(|| EnvFilter::new(level))
+        .add_directive(banner)
+}
+
 /// Logs to stderr at `level` (a Celery level name); `RUST_LOG` overrides it.
 fn init_logging(level: &str) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = filter_for(level, EnvFilter::try_from_default_env().ok());
     // A second worker in the same process keeps the first subscriber.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -131,6 +140,13 @@ mod tests {
         assert_eq!(tracing_level("critical"), "error");
         assert_eq!(tracing_level("debug"), "debug");
         assert_eq!(tracing_level("bogus"), "info");
+    }
+
+    #[test]
+    fn banner_always_enabled() {
+        let f = filter_for("warn", None).to_string();
+        assert!(f.contains("burmese::banner=info"), "{f}");
+        assert!(f.contains("warn"), "{f}");
     }
 
     #[test]

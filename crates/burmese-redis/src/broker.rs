@@ -131,7 +131,7 @@ fn rotate(cycle: &mut Vec<String>, last_used: &str) {
 
 impl RedisBroker {
     pub async fn connect(cfg: RedisConfig) -> Result<Self, BrokerError> {
-        let client = redis::Client::open(cfg.url.as_str()).map_err(redis_err)?;
+        let client = crate::client::open(&cfg.url).map_err(redis_err)?;
         let conn = ConnectionManager::new(client.clone())
             .await
             .map_err(redis_err)?;

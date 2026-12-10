@@ -1,5 +1,6 @@
 """The `burmese -A proj worker` CLI: config, sizing, running tasks, signals."""
 
+import json
 import os
 import signal
 import subprocess
@@ -7,6 +8,8 @@ import sys
 
 import psutil
 import pytest
+
+from burmese import cli
 
 sys.path.insert(0, os.path.dirname(__file__))
 from workers import APP_DIR, start_burmese_worker, stop_worker, wait_for  # noqa: E402
@@ -99,8 +102,124 @@ def test_sigterm_warm_shutdown_requeues_eta(burmese, redis_client):
     proc = burmese()
     _tasks().add.apply_async((1, 1), countdown=3600)
     wait_for(lambda: redis_client.hlen("unacked") == 1, timeout=15)
-    proc.send_signal(signal.SIGTERM)
+    # Group-wide, as systemd (KillMode=control-group) or `tini -g` send it: the
+    # children ignore it and the supervisor drives a warm shutdown.
+    os.killpg(proc.pid, signal.SIGTERM)
     assert proc.wait(timeout=10) == 0
     assert redis_client.llen("celery") == 1
     assert redis_client.hlen("unacked") == 0
     _assert_clean_exit_log(proc)
+
+
+def _group_empty(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:  # only zombies left (macOS)
+        return True
+    return False
+
+
+def test_cold_shutdown_stores_worker_lost(burmese, redis_client):
+    proc = burmese()
+    res = _tasks().sleep_for.delay(5)
+    wait_for(
+        lambda: redis_client.hget(f"burmese:task:{res.id}", "state") == b"STARTED", timeout=15
+    )
+    os.killpg(proc.pid, signal.SIGINT)
+    wait_for(lambda: "warm shutdown" in _log(proc), timeout=5)
+    os.killpg(proc.pid, signal.SIGINT)
+    assert proc.wait(timeout=15) != 0
+    assert res.state == "FAILURE"
+    meta = json.loads(redis_client.get(f"celery-task-meta-{res.id}"))
+    assert meta["result"]["exc_type"] == "WorkerLostError", meta
+    wait_for(lambda: _group_empty(proc.pid), timeout=5)
+    assert "Traceback" not in _log(proc)
+
+
+def test_second_signal_after_tasks_done_exits_zero(burmese):
+    proc = burmese()
+    proc.send_signal(signal.SIGTERM)
+    wait_for(lambda: "stopping worker processes" in _log(proc), timeout=10)
+    # The pool may already be down; either way nothing was running.
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=15) == 0
+    assert "running tasks were killed" not in _log(proc)
+    _assert_clean_exit_log(proc)
+
+
+def test_no_result_backend_runs_without_storing(burmese, redis_client):
+    proc = burmese(extra_env={"BURMESE_TEST_RESULT_BACKEND": ""})
+    assert "no result_backend configured; task results will not be stored" in _log(proc)
+    res = _tasks().add.delay(2, 3)
+    wait_for(
+        lambda: redis_client.hget(f"burmese:task:{res.id}", "state") == b"SUCCESS", timeout=15
+    )
+    assert redis_client.keys("celery-task-meta-*") == []
+
+
+def test_banner_and_ready_shown_at_warning_level(burmese):
+    proc = burmese(extra_args=["-l", "warning"])  # the helper waits for " ready."
+    log = _log(proc)
+    assert "2 × 1" in log
+    assert "worker 0 ready" not in log  # info lines are filtered
+    registered = int(log.split("tasks:")[1].split()[0])
+    # The test app's own tasks all live in sampleapp.tasks (other tests may
+    # register more in this process, so count by module).
+    from sampleapp import tasks
+
+    user_tasks = {n for n in tasks.add.app.tasks if n.startswith("sampleapp.")}
+    assert registered == len(user_tasks)
+
+
+def _run_cli(extra_env, args=()):
+    env = {**os.environ, **extra_env}
+    return subprocess.run(
+        [sys.executable, "-m", "burmese", "-A", "proj", "worker", *args],
+        cwd=APP_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_config_error_is_clean(django_app):
+    r = _run_cli({"BURMESE_TEST_VISIBILITY_TIMEOUT": "soon"})
+    assert r.returncode != 0
+    assert r.stderr.startswith("error:"), r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_unreachable_broker_is_clean(django_app):
+    r = _run_cli({"BURMESE_TEST_REDIS_URL": "redis://127.0.0.1:1/0"})
+    assert r.returncode != 0
+    assert "error: could not connect to the broker" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_check_redis_never_echoes_credentials():
+    assert cli._check_redis("brokers", "redis://u:p@h:6379/0") is None
+    assert cli._check_redis("brokers", "rediss://h:6380/0") is None
+    msg = cli._check_redis("brokers", "amqp://guest:secret@h//")
+    assert msg == "Burmese supports only Redis brokers; got amqp://…"
+    msg = cli._check_redis("brokers", "guest:secret@h")
+    assert msg == "Burmese supports only Redis brokers; got an invalid URL"
+    msg = cli._check_redis("result backends", None)
+    assert msg is not None and "no result_backend" in msg
+
+
+def test_hostname_like_celery():
+    import socket
+
+    assert cli._expand_hostname("foo") == "celery@foo"
+    assert cli._expand_hostname("w1@%h") == f"w1@{socket.gethostname()}"
+
+
+def test_temporary_log_removed():
+    proc = start_burmese_worker()
+    path = proc.burmese_tmp_log
+    assert os.path.exists(path)
+    stop_worker(proc)
+    assert not os.path.exists(path)

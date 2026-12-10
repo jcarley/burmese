@@ -6,7 +6,12 @@ publish = false
 
 [dependencies]
 burmese-core = { workspace = true }
-redis = { workspace = true }
+# rediss://: rustls with the system's root certificates (redis-py also uses the
+# system store); tls-rustls-insecure backs Celery's ssl_cert_reqs=CERT_NONE.
+redis = { workspace = true, features = ["tokio-rustls-comp", "tls-rustls-insecure"] }
+# rustls needs exactly one process-wide crypto provider; ring builds without cmake.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+url = "2"
 tokio = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
