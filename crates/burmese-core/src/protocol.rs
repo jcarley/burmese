@@ -94,7 +94,7 @@ fn opt_string(v: Option<&Value>) -> Option<String> {
 }
 
 /// Parse ISO 8601 with or without an offset; naive times are UTC.
-fn parse_time(
+pub(crate) fn parse_time(
     v: Option<&Value>,
     field: &'static str,
 ) -> Result<Option<DateTime<Utc>>, ProtocolError> {
