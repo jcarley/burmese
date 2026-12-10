@@ -53,7 +53,15 @@ else
   set_or_clear('result_repr', ev.result_repr)
   set_or_clear('exception', ev.exception)
   set_or_clear('traceback', ev.traceback)
-  if kind == 'retried' then redis.call('HINCRBY', h, 'retries', 1) end
+  if kind == 'retried' then
+    -- Order-independent (R14): retries = max(existing, event.retries + 1).
+    if has(ev.retries) then
+      local cur = tonumber(redis.call('HGET', h, 'retries')) or 0
+      if ev.retries + 1 > cur then redis.call('HSET', h, 'retries', ev.retries + 1) end
+    else
+      redis.call('HINCRBY', h, 'retries', 1)
+    end
+  end
 end
 
 redis.call('EXPIRE', h, ARGV[2])

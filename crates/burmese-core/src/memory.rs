@@ -215,7 +215,12 @@ impl TaskStateStore for MemoryStateStore {
                 r.exception = e.exception.clone();
                 r.traceback = e.traceback.clone();
                 if e.kind == TaskEventKind::Retried {
-                    r.retries += 1;
+                    // Order-independent (R14): attempt n failing means at least
+                    // n + 1 retries, even if the retry copy was received first.
+                    r.retries = match e.retries {
+                        Some(n) => r.retries.max(n.saturating_add(1)),
+                        None => r.retries.saturating_add(1),
+                    };
                 }
             }
         }
@@ -349,5 +354,22 @@ mod tests {
         let r = s.get("a").await.unwrap().unwrap();
         assert_eq!(r.state, TaskState::Received);
         assert_eq!(r.retries, 1);
+    }
+
+    #[tokio::test]
+    async fn state_store_retry_copy_received_before_retried() {
+        // The republished retry (retries=1) is received before the failing
+        // attempt's (retries=0) Retried is recorded: still counts once.
+        let s = MemoryStateStore::new();
+        s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
+        s.record(&ev("a", TaskEventKind::Started)).await.unwrap();
+        let copy = TaskEvent {
+            retries: Some(1),
+            ..ev("a", TaskEventKind::Received)
+        };
+        s.record(&copy).await.unwrap();
+        s.record(&ev("a", TaskEventKind::Retried)).await.unwrap();
+        let r = s.get("a").await.unwrap().unwrap();
+        assert_eq!((r.state, r.retries), (TaskState::Retry, 1));
     }
 }

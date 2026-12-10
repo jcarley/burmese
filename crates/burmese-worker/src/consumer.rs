@@ -28,7 +28,7 @@ use burmese_core::traits::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
@@ -52,6 +52,10 @@ struct Inner {
     hostname: String,
     restore_interval: Duration,
     shutdown_timeout: Option<Duration>,
+    /// Jobs still running when `shutdown_timeout` expired; see
+    /// [`Consumer::drain_detached`]. Each job holds an `Arc<Inner>`, so dropping
+    /// the `Consumer` never aborts them.
+    detached: Mutex<JoinSet<()>>,
 }
 
 pub struct Consumer {
@@ -93,6 +97,7 @@ impl Consumer {
                 hostname: cfg.hostname.clone(),
                 restore_interval: cfg.restore_interval,
                 shutdown_timeout: cfg.shutdown_timeout,
+                detached: Mutex::new(JoinSet::new()),
             }),
         }
     }
@@ -100,14 +105,44 @@ impl Consumer {
     /// Consume until `shutdown` is cancelled, then put ETA-held messages back
     /// on their queues and wait for running jobs (up to `shutdown_timeout`).
     ///
+    /// Jobs still running when `shutdown_timeout` expires are not cancelled
+    /// (that would lose their outcomes): they are kept for
+    /// [`Self::drain_detached`]. The caller should then kill the pool, which
+    /// resolves them as `WorkerLostError`, and call `drain_detached` so those
+    /// results get stored. Don't drop this future before it returns: that
+    /// cancels in-flight jobs.
+    ///
     /// Transient broker/backend/store errors are logged; they never end the loop.
     pub async fn run(&self, shutdown: CancellationToken) -> Result<(), WorkerError> {
         tokio::join!(self.inner.sweep(&shutdown), self.inner.consume(&shutdown));
         Ok(())
     }
+
+    /// Waits up to `limit` for jobs `run` left running at its shutdown timeout,
+    /// so their results are stored and recorded. Returns how many were still
+    /// running at `limit`; those are detached and no longer awaitable.
+    pub async fn drain_detached(&self, limit: Duration) -> usize {
+        let mut jobs = std::mem::take(&mut *self.inner.detached());
+        let _ = tokio::time::timeout(limit, async {
+            while let Some(r) = jobs.join_next().await {
+                log_join(r);
+            }
+        })
+        .await;
+        let left = jobs.len();
+        if left > 0 {
+            tracing::warn!("{left} task(s) still running after {limit:?}; giving up on them");
+            jobs.detach_all();
+        }
+        left
+    }
 }
 
 impl Inner {
+    fn detached(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.detached.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Every `restore_interval`, redeliver messages past the visibility timeout.
     async fn sweep(&self, shutdown: &CancellationToken) {
         loop {
@@ -214,8 +249,10 @@ impl Inner {
                         jobs.len()
                     );
                     // Don't abort them: a cancelled run loses its outcome. Whoever
-                    // kills the pool next resolves them, and they still store results.
-                    jobs.detach_all();
+                    // kills the pool next resolves them; drain_detached awaits them.
+                    let mut detached = self.detached();
+                    let mut previous = std::mem::replace(&mut *detached, jobs);
+                    previous.detach_all();
                 }
             }
         }
@@ -300,7 +337,12 @@ impl Inner {
                 ..event(&msg, TaskEventKind::Started)
             })
             .await;
-            let outcome = slot.run(job).await;
+            // Its own task, so a panic in the executor becomes a failure
+            // result instead of an acked message stuck at STARTED.
+            let outcome = match tokio::spawn(slot.run(job)).await {
+                Ok(o) => o,
+                Err(e) => runner_lost(&msg, e),
+            };
             this.finish(&msg, outcome).await;
         });
     }
@@ -334,6 +376,8 @@ impl Inner {
                 TaskEvent {
                     exception: Some(exc()),
                     traceback: o.traceback.clone(),
+                    // The failing attempt's count; the store makes it n + 1 (R14).
+                    retries: Some(msg.retries),
                     ..event(msg, TaskEventKind::Retried)
                 },
             ),
@@ -402,6 +446,30 @@ fn event(msg: &TaskMessage, kind: TaskEventKind) -> TaskEvent {
         retries: None,
         result_repr: None,
         exception: None,
+        traceback: None,
+    }
+}
+
+/// The outcome of a job whose runner panicked (Celery's `WorkerLostError`).
+fn runner_lost(msg: &TaskMessage, e: JoinError) -> Outcome {
+    let what = match e.try_into_panic() {
+        Ok(p) => p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into()),
+        Err(_) => "cancelled".into(),
+    };
+    tracing::error!("task {}[{}] runner panicked: {what}", msg.task, msg.id);
+    Outcome {
+        id: msg.id.clone(),
+        state: OutcomeState::Failure,
+        result: Value::Null,
+        exception: Some(ExceptionInfo {
+            exc_type: "WorkerLostError".into(),
+            exc_message: vec![Value::String(format!("Task runner panicked: {what}"))],
+            exc_module: "billiard.exceptions".into(),
+        }),
         traceback: None,
     }
 }
@@ -623,6 +691,7 @@ mod tests {
         backend: Arc<MemoryBackend>,
         store: Arc<MemoryStateStore>,
         exec: Arc<FakeExecutor>,
+        consumer: Arc<Consumer>,
         shutdown: CancellationToken,
         handle: JoinHandle<Result<(), WorkerError>>,
     }
@@ -641,21 +710,23 @@ mod tests {
         let backend = Arc::new(MemoryBackend::new());
         let store = Arc::new(MemoryStateStore::new());
         let exec = Arc::new(exec);
-        let consumer = Consumer::new(
+        let consumer = Arc::new(Consumer::new(
             broker.clone(),
             backend.clone(),
             store.clone(),
             Arc::new(ArcExec(exec.clone())),
             &cfg,
-        );
+        ));
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
-        let handle = tokio::spawn(async move { consumer.run(token).await });
+        let c = consumer.clone();
+        let handle = tokio::spawn(async move { c.run(token).await });
         Harness {
             broker,
             backend,
             store,
             exec,
+            consumer,
             shutdown,
             handle,
         }
@@ -1040,10 +1111,114 @@ mod tests {
         (&mut h.handle).await.unwrap().unwrap();
         assert!(t0.elapsed() >= Duration::from_secs(1));
         assert!(h.backend.stored("n").is_none());
-        // The detached job keeps going and still stores its result.
+        // The caller (after killing the pool) awaits the leftover jobs, which
+        // still store their results.
         gate.add_permits(1);
-        h.wait_state("n", TaskState::Success).await;
+        assert_eq!(h.consumer.drain_detached(Duration::from_secs(5)).await, 0);
         assert_eq!(h.backend.stored("n").unwrap().status, TaskState::Success);
+        assert_eq!(h.record("n").await.unwrap().state, TaskState::Success);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_detached_is_bounded() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("o", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        let mut c = cfg();
+        c.shutdown_timeout = Some(Duration::from_secs(1));
+        let mut h = start_with(broker, exec, c);
+        h.wait_state("o", TaskState::Started).await;
+        h.shutdown.cancel();
+        (&mut h.handle).await.unwrap().unwrap();
+        let t0 = Instant::now();
+        assert_eq!(h.consumer.drain_detached(Duration::from_secs(2)).await, 1);
+        assert!(t0.elapsed() >= Duration::from_secs(2));
+        // Nothing left to wait for afterwards.
+        assert_eq!(h.consumer.drain_detached(Duration::from_secs(2)).await, 0);
+    }
+
+    /// Silences the panic hook for the deliberate test panic only.
+    fn quiet_test_panics() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let msg = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .unwrap_or_default();
+                if !msg.contains("deliberate test panic") {
+                    prev(info);
+                }
+            }));
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicking_job_stores_worker_lost_failure() {
+        quiet_test_panics();
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push("celery", &message("p", "t.boom", json!([]), Msg::default()));
+        broker.push(
+            "celery",
+            &message("q", "t.add", json!([1, 1]), Msg::default()),
+        );
+        let script: Script = Box::new(|job| {
+            if job.id == "p" {
+                panic!("deliberate test panic");
+            }
+            outcome(job, OutcomeState::Success, json!(2))
+        });
+        let h = start(broker, FakeExecutor::new(1, script));
+        h.wait_state("p", TaskState::Failure).await;
+        let meta = h.backend.stored("p").unwrap();
+        assert_eq!(meta.result["exc_type"], json!("WorkerLostError"));
+        assert_eq!(meta.result["exc_module"], json!("billiard.exceptions"));
+        let text = meta.result["exc_message"][0].as_str().unwrap().to_string();
+        assert!(text.contains("deliberate test panic"), "{text}");
+        let r = h.record("p").await.unwrap();
+        assert_eq!(r.exception.unwrap().exc_type, "WorkerLostError");
+        // The consumer keeps going.
+        h.wait_state("q", TaskState::Success).await;
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_republished_copy_received_counts_once() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("r", "t.retry", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let script: Script = Box::new(|job| outcome(job, OutcomeState::Retry, Value::Null));
+        let mut exec = FakeExecutor::new(1, script);
+        exec.gate = Some(gate.clone());
+        let h = start(broker, exec);
+        h.wait_state("r", TaskState::Started).await;
+        // The retry copy (retries=1) is received before this attempt's Retried.
+        h.store
+            .record(&TaskEvent {
+                retries: Some(1),
+                ..event(&parsed("r"), TaskEventKind::Received)
+            })
+            .await
+            .unwrap();
+        gate.add_permits(1);
+        h.wait_state("r", TaskState::Retry).await;
+        assert_eq!(h.record("r").await.unwrap().retries, 1);
+        h.stop().await;
+    }
+
+    fn parsed(id: &str) -> TaskMessage {
+        let raw = message(id, "t.retry", json!([]), Msg::default());
+        burmese_core::protocol::parse_envelope(&raw).unwrap().1
     }
 
     #[test]

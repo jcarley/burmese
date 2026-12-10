@@ -412,6 +412,19 @@ async fn state_store_matches_memory_store() {
                 sparse("retries_max", Retried, 9),
             ],
         ),
+        (
+            // The retry copy is received before the original's Retried.
+            "retry_reordered",
+            vec![
+                full("retry_reordered", Received, 1),
+                full("retry_reordered", Started, 2),
+                TaskEvent {
+                    retries: Some(1),
+                    ..full("retry_reordered", Received, 3)
+                },
+                full("retry_reordered", Retried, 4),
+            ],
+        ),
     ];
     for (id, events) in &seqs {
         for e in events {
@@ -429,4 +442,6 @@ async fn state_store_matches_memory_store() {
             );
         }
     }
+    let r = redis_store.get("retry_reordered").await.unwrap().unwrap();
+    assert_eq!(r.retries, 1);
 }
