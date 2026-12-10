@@ -22,7 +22,7 @@ use crate::pool::{Executor, ProcessPool};
 use crate::sizing::MemoryLimit;
 use burmese_core::disabled::DisabledBackend;
 use burmese_core::traits::{Broker, ResultBackend, TaskStateStore};
-use burmese_redis::{RedisBroker, RedisConfig, RedisResultBackend, RedisStateStore};
+use burmese_redis::{RedisBroker, RedisResultBackend, RedisStateStore};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -126,22 +126,10 @@ async fn connect_broker(cfg: &WorkerConfig) -> Result<RedisBroker, WorkerError> 
 
 async fn start(cfg: &WorkerConfig) -> Result<Started, WorkerError> {
     let broker = connect_broker(cfg).await?;
-    let backend: Arc<dyn ResultBackend> = match &cfg.result_backend_url {
-        Some(url) => {
-            let backend_cfg = RedisConfig {
-                url: url.clone(),
-                socket_timeout: cfg.result_socket_timeout,
-                socket_connect_timeout: cfg.result_socket_connect_timeout,
-                ..cfg.redis.clone()
-            };
-            Arc::new(
-                RedisResultBackend::connect(backend_cfg)
-                    .await
-                    .map_err(|e| {
-                        WorkerError::Other(format!("could not connect to the result backend: {e}"))
-                    })?,
-            )
-        }
+    let backend: Arc<dyn ResultBackend> = match cfg.result_backend_config() {
+        Some(backend_cfg) => Arc::new(RedisResultBackend::connect(backend_cfg).await.map_err(
+            |e| WorkerError::Other(format!("could not connect to the result backend: {e}")),
+        )?),
         None => {
             tracing::warn!("no result_backend configured; task results will not be stored");
             Arc::new(DisabledBackend)

@@ -108,6 +108,33 @@ the banner and the `ready.` line show at every level, so a task's stderr
 `worker_hijack_root_logger` is true (the default) and the app hasn't
 configured the root logger itself (e.g. through Django's `LOGGING`). A `celery.task` logger the app gave its own handler is left alone too, so task lines aren't printed twice.
 
+## Dashboard (Django admin)
+
+Add `"burmese.contrib.django"` to `INSTALLED_APPS` and run `migrate` (it
+creates no table, only the `burmese.view_task` permission): the admin gets
+Burmese > Tasks. Superusers see it; other staff need `view_task`. The Celery
+app is Celery's current app (a standard Django project sets it in
+`proj/__init__.py`), or `BURMESE_CELERY_APP = "proj.celery:app"`. It reads
+the same queues as a worker without `-Q` (`task_queues`, else
+`task_default_queue`), 50 tasks a page, newest first. "Live poll" reloads the
+page every 3 s.
+
+- **Filters.** Queued is what waits in the queue lists now. Scheduled is a
+  message a Burmese worker holds until its ETA; Retried is a task in RETRY or
+  a retry waiting out its countdown (a retry without a countdown runs at once
+  and shows as Running). Records written before the upgrade appear under the
+  other filters after their next event (they show under All meanwhile).
+- **Tasks run by a Celery worker** have no Burmese record. The dashboard
+  records a PENDING one for each message it shows under Queued, and shows its
+  Celery result (state, result or exception) under All, labelled "run by a
+  Celery worker", never under Succeeded or Failed. A task that left the queue
+  before anyone looked at Queued doesn't appear.
+- **Redis.** Each web process connects once, on first use (again after a
+  fork), with one connection for reading the queues (`LLEN`/`LRANGE` only:
+  the dashboard can't take a message), one for the task records and one for
+  the result backend. Its only writes are those PENDING records and trimming
+  expired entries from the `burmese:tasks:<BUCKET>` indexes it reads.
+
 ## Startup and failures
 
 - A worker process that doesn't come up within 60 s (fork) or 180 s (spawn)

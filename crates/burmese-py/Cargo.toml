@@ -14,6 +14,12 @@ pyo3.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 base64.workspace = true
 burmese-worker.workspace = true
+burmese-core.workspace = true
+burmese-redis.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+futures-util = "0.3"
 tracing-subscriber.workspace = true
 
 [features]

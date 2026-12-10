@@ -144,6 +144,7 @@ async fn state_record_survives_a_stall() {
         args_repr: None,
         kwargs_repr: None,
         retries: Some(0),
+        eta: None,
         result_repr: None,
         exception: None,
         traceback: None,

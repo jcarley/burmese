@@ -107,9 +107,15 @@ name = "burmese-py"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "burmese-core",
+ "burmese-redis",
  "burmese-worker",
+ "chrono",
+ "futures-util",
  "pyo3",
  "serde_json",
+ "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 

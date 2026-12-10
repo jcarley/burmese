@@ -1,0 +1,41 @@
+{% extends "admin/base_site.html" %}
+{% block extrahead %}{{ block.super }}{% if poll %}<meta http-equiv="refresh" content="3">{% endif %}{% endblock %}
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; Tasks</div>{% endblock %}
+{% block content %}
+<div id="content-main">
+  <nav aria-label="Filter tasks">
+    <ul class="object-tools" style="float:none; margin:0 0 1em; display:flex; flex-wrap:wrap; gap:.4em">
+    {% for name, title, url in filters %}
+      <li><a href="{{ url }}"{% if name == current %} aria-current="page" style="background:var(--selected-bg); color:var(--body-fg)"{% endif %}>{{ title }}</a></li>
+    {% endfor %}
+      <li><a href="{{ poll_url }}">Live poll: {{ poll|yesno:"on,off" }}</a></li>
+    </ul>
+  </nav>
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+  <p>{{ total }} task{{ total|pluralize }}</p>
+  <table style="width:100%">
+    <thead><tr><th scope="col">Task</th><th scope="col">Name</th><th scope="col">State</th><th scope="col">Queue</th><th scope="col">Args</th><th scope="col">Retries</th><th scope="col">When</th><th scope="col">Worker</th></tr></thead>
+    <tbody>
+    {% for t in rows %}
+      <tr>
+        <td><a href="{% url 'admin:burmese_task_change' t.task_id %}"><code>{{ t.task_id }}</code></a></td>
+        <td>{{ t.name|default:"" }}</td>
+        <td>{{ t.label }}</td>
+        <td>{{ t.queue|default:"" }}</td>
+        <td><code>{{ t.args_repr|default:"" }}</code></td>
+        <td>{{ t.retries }}</td>
+        <td>{% if t.when %}<time datetime="{{ t.when|date:'c' }}">{{ t.when }}</time>{% endif %}</td>
+        <td>{{ t.worker|default:"" }}</td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="8">No tasks.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="paginator">
+    {% if prev_url %}<a href="{{ prev_url }}">&lsaquo; Newer</a>{% endif %}
+    Page {{ page }}
+    {% if next_url %}<a href="{{ next_url }}">Older &rsaquo;</a>{% endif %}
+  </p>
+</div>
+{% endblock %}

@@ -43,38 +43,14 @@ fn tracing_level(level: &str) -> &'static str {
     }
 }
 
-/// Builds the worker config from the dict `burmese.cli` passes.
-fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
-    let mut cfg = WorkerConfig::new(
-        req::<String>(config, "app")?,
-        req::<String>(config, "python")?,
-    );
-    if let Some(cwd) = opt::<String>(config, "cwd")? {
-        cfg.cwd = cwd.into();
-    }
-    cfg.sizing = resolve_sizing(
-        opt(config, "concurrency")?,
-        opt(config, "processes")?,
-        opt(config, "threads")?,
-        system_cpu_limit(),
-        cpu_count(),
-    );
-    cfg.start_method = match opt::<String>(config, "start_method")?.as_deref() {
-        None | Some("fork") => StartMethod::Fork,
-        Some("spawn") => StartMethod::Spawn,
-        Some(other) => {
-            return Err(PyValueError::new_err(format!(
-                "start_method must be 'fork' or 'spawn', not {other:?}"
-            )));
-        }
-    };
+/// Sets `cfg`'s queues, broker and result backend from `config` (the keys of
+/// `burmese.cli.redis_config`), shared by the worker and the dashboard so both
+/// use the same Redis keys and record TTL.
+pub(crate) fn redis_settings(cfg: &mut WorkerConfig, config: &Bound<'_, PyDict>) -> PyResult<()> {
     if let Some(queues) = opt::<Vec<String>>(config, "queues")?
         && !queues.is_empty()
     {
         cfg.queues = queues;
-    }
-    if let Some(hostname) = opt::<String>(config, "hostname")? {
-        cfg.hostname = hostname;
     }
     cfg.redis.url = req(config, "broker_url")?;
     cfg.result_backend_url = opt(config, "result_backend")?;
@@ -109,6 +85,38 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     if let Some(ttl) = cfg.redis.result_expires {
         cfg.redis.record_expires = ttl;
     }
+    Ok(())
+}
+
+/// Builds the worker config from the dict `burmese.cli` passes.
+fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
+    let mut cfg = WorkerConfig::new(
+        req::<String>(config, "app")?,
+        req::<String>(config, "python")?,
+    );
+    if let Some(cwd) = opt::<String>(config, "cwd")? {
+        cfg.cwd = cwd.into();
+    }
+    cfg.sizing = resolve_sizing(
+        opt(config, "concurrency")?,
+        opt(config, "processes")?,
+        opt(config, "threads")?,
+        system_cpu_limit(),
+        cpu_count(),
+    );
+    cfg.start_method = match opt::<String>(config, "start_method")?.as_deref() {
+        None | Some("fork") => StartMethod::Fork,
+        Some("spawn") => StartMethod::Spawn,
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "start_method must be 'fork' or 'spawn', not {other:?}"
+            )));
+        }
+    };
+    if let Some(hostname) = opt::<String>(config, "hostname")? {
+        cfg.hostname = hostname;
+    }
+    redis_settings(&mut cfg, config)?;
     cfg.max_memory_per_child_kib = opt::<u64>(config, "max_memory_per_child")?.filter(|&k| k > 0);
     cfg.max_tasks_per_child = opt::<u64>(config, "max_tasks_per_child")?.filter(|&n| n > 0);
     if let Some(retry) = opt::<bool>(config, "connection_retry_on_startup")? {

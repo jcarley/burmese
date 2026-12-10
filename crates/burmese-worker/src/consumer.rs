@@ -25,6 +25,7 @@ use burmese_core::protocol::TaskMessage;
 use burmese_core::result::{ExceptionInfo, ResultMeta};
 use burmese_core::traits::{
     Broker, Delivery, DeliveryTag, ResultBackend, TaskEvent, TaskEventKind, TaskStateStore,
+    truncated_json,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -43,8 +44,6 @@ const ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on all of warm shutdown's restores of ETA-held messages together.
 const SHUTDOWN_RESTORE_DEADLINE: Duration = Duration::from_secs(30);
-/// Length of the `argsrepr`/`kwargsrepr`/result reprs we generate.
-const REPR_MAX_CHARS: usize = 200;
 /// Length of the traceback kept in a task record (the stored result keeps it whole).
 const TRACEBACK_MAX_CHARS: usize = 8192;
 
@@ -276,18 +275,7 @@ impl Inner {
     /// Steps 1–4: record, then reject unregistered/expired or hold an ETA.
     async fn accept(&self, d: Delivery) -> Accepted {
         let msg = &d.message;
-        let received = TaskEvent {
-            name: Some(msg.task.clone()),
-            queue: Some(d.queue.clone()),
-            args_repr: Some(msg.argsrepr.clone().unwrap_or_else(|| args_repr(&msg.args))),
-            kwargs_repr: Some(
-                msg.kwargsrepr
-                    .clone()
-                    .unwrap_or_else(|| truncated_json(&Value::Object(msg.kwargs.clone()))),
-            ),
-            retries: Some(msg.retries),
-            ..event(msg, TaskEventKind::Received)
-        };
+        let received = TaskEvent::from_message(msg, &d.queue, TaskEventKind::Received);
 
         if !self.executor.registered().contains(&msg.task) {
             self.record(received).await;
@@ -316,7 +304,13 @@ impl Inner {
         }
         match msg.eta.filter(|eta| *eta > now_wall) {
             Some(eta) => {
-                self.record(received).await;
+                // The ETA is recorded only while the message is held: the
+                // dashboard shows it as Scheduled (or Retry, for a retry).
+                self.record(TaskEvent {
+                    eta: Some(eta),
+                    ..received
+                })
+                .await;
                 // Timers run on the tokio clock; convert once, here.
                 let now = Instant::now();
                 let due = to_instant(eta, now_wall, now);
@@ -486,20 +480,7 @@ impl Inner {
 }
 
 fn event(msg: &TaskMessage, kind: TaskEventKind) -> TaskEvent {
-    TaskEvent {
-        task_id: msg.id.clone(),
-        kind,
-        at: Utc::now(),
-        name: None,
-        queue: None,
-        worker: None,
-        args_repr: None,
-        kwargs_repr: None,
-        retries: None,
-        result_repr: None,
-        exception: None,
-        traceback: None,
-    }
+    TaskEvent::new(&msg.id, kind)
 }
 
 /// The outcome of a job whose runner panicked (Celery's `WorkerLostError`).
@@ -537,10 +518,6 @@ fn to_instant(t: DateTime<Utc>, now_wall: DateTime<Utc>, now: Instant) -> Instan
     now + (t - now_wall).to_std().unwrap_or(Duration::ZERO)
 }
 
-fn truncated_json(v: &Value) -> String {
-    v.to_string().chars().take(REPR_MAX_CHARS).collect()
-}
-
 /// The end of `tb`, where the exception is, cut to [`TRACEBACK_MAX_CHARS`].
 fn record_traceback(tb: &str) -> String {
     let skip = tb.chars().count().saturating_sub(TRACEBACK_MAX_CHARS);
@@ -549,11 +526,6 @@ fn record_traceback(tb: &str) -> String {
     }
     let start = tb.char_indices().nth(skip).map_or(0, |(i, _)| i);
     format!("…{}", &tb[start..])
-}
-
-/// `argsrepr` when the message has none: the args as JSON, cut to 200 chars.
-fn args_repr(args: &[Value]) -> String {
-    truncated_json(&Value::Array(args.to_vec()))
 }
 
 /// The job for `d`: `request` is Celery's request context, built like Celery's
@@ -835,6 +807,7 @@ mod tests {
         assert!(r.started_at.is_some() && r.received_at.is_some());
         // Recorded in the job now, but still received first.
         assert!(r.received_at <= r.started_at);
+        assert_eq!(r.eta, None, "an ETA is recorded only while held");
         assert_eq!(r.worker.as_deref(), Some("burmese@test"));
         assert_eq!(r.name.as_deref(), Some("t.add"));
         assert_eq!(r.queue.as_deref(), Some("celery"));
@@ -947,6 +920,8 @@ mod tests {
         let t0 = Instant::now();
         let h = start(broker, FakeExecutor::new(1, add_script()));
         h.wait_state("f", TaskState::Received).await;
+        let r = h.record("f").await.unwrap();
+        assert_eq!(r.bucket(), burmese_core::state::TaskBucket::Scheduled);
         tokio::time::advance(Duration::from_millis(100)).await;
         assert!(t0.elapsed() < Duration::from_millis(300));
         assert_eq!(h.broker.unacked_count(), 1, "held unacked before the eta");
@@ -1424,7 +1399,7 @@ mod tests {
     #[test]
     fn repr_fallback_truncates_on_char_boundary() {
         let args = vec![json!("é".repeat(300))];
-        let r = args_repr(&args);
+        let r = truncated_json(&Value::Array(args));
         assert_eq!(r.chars().count(), 200);
     }
 }

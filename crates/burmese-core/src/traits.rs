@@ -1,9 +1,10 @@
 //! Abstraction layer over brokers, result backends and the task-state store.
 use crate::protocol::{Envelope, TaskMessage};
 use crate::result::{ExceptionInfo, ResultMeta};
-use crate::state::TaskState;
+use crate::state::{TaskBucket, TaskState};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -81,6 +82,9 @@ pub trait ResultBackend: Send + Sync {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEventKind {
+    /// Seen waiting in a queue (by the dashboard): creates a PENDING record if
+    /// there is none, and never changes an existing one.
+    Queued,
     Received,
     Started,
     Succeeded,
@@ -100,9 +104,63 @@ pub struct TaskEvent {
     pub args_repr: Option<String>,
     pub kwargs_repr: Option<String>,
     pub retries: Option<u32>,
+    /// Queued: the message's ETA. Received: the ETA it is held until, or
+    /// `None` (it runs now), which clears the record's.
+    pub eta: Option<DateTime<Utc>>,
     pub result_repr: Option<String>,
     pub exception: Option<ExceptionInfo>,
     pub traceback: Option<String>,
+}
+
+/// Longest args, kwargs and result repr stored in a task record.
+pub const REPR_MAX_CHARS: usize = 200;
+
+/// `v` as JSON, cut to [`REPR_MAX_CHARS`] characters.
+pub fn truncated_json(v: &Value) -> String {
+    v.to_string().chars().take(REPR_MAX_CHARS).collect()
+}
+
+impl TaskEvent {
+    /// A `kind` event for `id` now, with no details.
+    pub fn new(id: &str, kind: TaskEventKind) -> Self {
+        Self {
+            task_id: id.into(),
+            kind,
+            at: Utc::now(),
+            name: None,
+            queue: None,
+            worker: None,
+            args_repr: None,
+            kwargs_repr: None,
+            retries: None,
+            eta: None,
+            result_repr: None,
+            exception: None,
+            traceback: None,
+        }
+    }
+
+    /// A `kind` event with what `msg` (from `queue`) says about the task: name,
+    /// queue, args/kwargs reprs (the message's own, else JSON cut to 200 chars)
+    /// and retries. `eta` is left unset.
+    pub fn from_message(msg: &TaskMessage, queue: &str, kind: TaskEventKind) -> Self {
+        Self {
+            name: Some(msg.task.clone()),
+            queue: Some(queue.into()),
+            args_repr: Some(
+                msg.argsrepr
+                    .clone()
+                    .unwrap_or_else(|| truncated_json(&Value::Array(msg.args.clone()))),
+            ),
+            kwargs_repr: Some(
+                msg.kwargsrepr
+                    .clone()
+                    .unwrap_or_else(|| truncated_json(&Value::Object(msg.kwargs.clone()))),
+            ),
+            retries: Some(msg.retries),
+            ..Self::new(&msg.id, kind)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +173,7 @@ pub struct TaskRecord {
     pub args_repr: Option<String>,
     pub kwargs_repr: Option<String>,
     pub retries: u32,
+    pub eta: Option<DateTime<Utc>>,
     pub received_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -123,9 +182,45 @@ pub struct TaskRecord {
     pub traceback: Option<String>,
 }
 
+impl TaskRecord {
+    pub fn bucket(&self) -> TaskBucket {
+        TaskBucket::of(self.state, self.eta.is_some(), self.retries)
+    }
+}
+
 #[async_trait]
 pub trait TaskStateStore: Send + Sync {
     /// Merge the event into the task's record.
     async fn record(&self, event: &TaskEvent) -> Result<(), StoreError>;
     async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError>;
+    /// The records in `bucket` (all of them for `None`), last updated first:
+    /// the total and the page `offset..offset + limit`.
+    async fn list(
+        &self,
+        bucket: Option<TaskBucket>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<TaskRecord>), StoreError>;
+}
+
+/// A message waiting in a queue.
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub queue: String,
+    pub message: TaskMessage,
+}
+
+/// Read-only access to the waiting messages, for the dashboard: it can look
+/// at queues but never take a message off one.
+#[async_trait]
+pub trait QueueReader: Send + Sync {
+    /// The messages waiting in `queues`, in priority order and newest first
+    /// within a priority: the total and the page `offset..offset + limit`.
+    /// Undecodable messages count in the total but are left out of the page.
+    async fn peek(
+        &self,
+        queues: &[String],
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<QueuedMessage>), BrokerError>;
 }

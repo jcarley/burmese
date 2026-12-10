@@ -1,0 +1,28 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; <a href="{% url 'admin:burmese_task_changelist' %}">Tasks</a> &rsaquo; {{ title }}</div>{% endblock %}
+{% block content %}
+<div id="content-main">
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+  {% if task %}
+  <table>
+    <tbody>
+      <tr><th scope="row">ID</th><td><code>{{ task.task_id }}</code></td></tr>
+      <tr><th scope="row">Name</th><td>{{ task.name|default:"" }}</td></tr>
+      <tr><th scope="row">State</th><td>{{ task.label }}</td></tr>
+      <tr><th scope="row">Queue</th><td>{{ task.queue|default:"" }}</td></tr>
+      <tr><th scope="row">Args</th><td><code>{{ task.args_repr|default:"" }}</code></td></tr>
+      <tr><th scope="row">Kwargs</th><td><code>{{ task.kwargs_repr|default:"" }}</code></td></tr>
+      <tr><th scope="row">Retries</th><td>{{ task.retries }}</td></tr>
+      <tr><th scope="row">Worker</th><td>{{ task.worker|default:"" }}</td></tr>
+      <tr><th scope="row">ETA</th><td>{{ task.eta|default:"" }}</td></tr>
+      <tr><th scope="row">Received</th><td>{{ task.received_at|default:"" }}</td></tr>
+      <tr><th scope="row">Started</th><td>{{ task.started_at|default:"" }}</td></tr>
+      <tr><th scope="row">Finished</th><td>{{ task.finished_at|default:"" }}</td></tr>
+      {% if task.result_repr %}<tr><th scope="row">Result</th><td><code>{{ task.result_repr }}</code></td></tr>{% endif %}
+      {% if task.exception %}<tr><th scope="row">Exception</th><td><code>{{ task.exception }}</code></td></tr>{% endif %}
+    </tbody>
+  </table>
+  {% if task.traceback %}<h2>Traceback</h2><pre>{{ task.traceback }}</pre>{% endif %}
+  {% endif %}
+</div>
+{% endblock %}

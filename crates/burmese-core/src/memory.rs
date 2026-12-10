@@ -1,7 +1,7 @@
 //! In-memory fakes of the core traits (feature `testing`).
 use crate::protocol::parse_envelope;
 use crate::result::ResultMeta;
-use crate::state::TaskState;
+use crate::state::{TaskBucket, TaskState};
 use crate::traits::*;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -151,9 +151,12 @@ impl ResultBackend for MemoryBackend {
     }
 }
 
+/// Each record with the sequence number of its last update, and the last one.
+type Records = (HashMap<String, (u64, TaskRecord)>, u64);
+
 #[derive(Default)]
 pub struct MemoryStateStore {
-    records: Mutex<HashMap<String, TaskRecord>>,
+    records: Mutex<Records>,
 }
 
 impl MemoryStateStore {
@@ -165,27 +168,48 @@ impl MemoryStateStore {
 #[async_trait]
 impl TaskStateStore for MemoryStateStore {
     async fn record(&self, e: &TaskEvent) -> Result<(), StoreError> {
-        let mut recs = self.records.lock().unwrap();
-        let r = recs.entry(e.task_id.clone()).or_insert_with(|| TaskRecord {
-            task_id: e.task_id.clone(),
-            state: TaskState::Pending,
-            name: None,
-            queue: None,
-            worker: None,
-            args_repr: None,
-            kwargs_repr: None,
-            retries: 0,
-            received_at: None,
-            started_at: None,
-            finished_at: None,
-            result_repr: None,
-            exception: None,
-            traceback: None,
+        let mut guard = self.records.lock().unwrap();
+        let (recs, seq) = &mut *guard;
+        if e.kind == TaskEventKind::Queued && recs.contains_key(&e.task_id) {
+            return Ok(());
+        }
+        *seq += 1;
+        let (at, r) = recs.entry(e.task_id.clone()).or_insert_with(|| {
+            (
+                0,
+                TaskRecord {
+                    task_id: e.task_id.clone(),
+                    state: TaskState::Pending,
+                    name: None,
+                    queue: None,
+                    worker: None,
+                    args_repr: None,
+                    kwargs_repr: None,
+                    retries: 0,
+                    eta: None,
+                    received_at: None,
+                    started_at: None,
+                    finished_at: None,
+                    result_repr: None,
+                    exception: None,
+                    traceback: None,
+                },
+            )
         });
+        *at = *seq;
         match e.kind {
+            TaskEventKind::Queued => {
+                r.name = e.name.clone();
+                r.queue = e.queue.clone();
+                r.args_repr = e.args_repr.clone();
+                r.kwargs_repr = e.kwargs_repr.clone();
+                r.retries = e.retries.unwrap_or_default();
+                r.eta = e.eta;
+            }
             TaskEventKind::Received => {
                 r.state = TaskState::Received;
                 r.received_at = Some(e.at);
+                r.eta = e.eta;
                 r.name = e.name.clone().or(r.name.take());
                 r.queue = e.queue.clone().or(r.queue.take());
                 r.args_repr = e.args_repr.clone().or(r.args_repr.take());
@@ -235,7 +259,35 @@ impl TaskStateStore for MemoryStateStore {
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
-        Ok(self.records.lock().unwrap().get(task_id).cloned())
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .0
+            .get(task_id)
+            .map(|(_, r)| r.clone()))
+    }
+
+    async fn list(
+        &self,
+        bucket: Option<TaskBucket>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<TaskRecord>), StoreError> {
+        let guard = self.records.lock().unwrap();
+        let mut hits: Vec<&(u64, TaskRecord)> = guard
+            .0
+            .values()
+            .filter(|(_, r)| bucket.is_none_or(|b| r.bucket() == b))
+            .collect();
+        hits.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        let page = hits
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, r)| r.clone())
+            .collect();
+        Ok((hits.len(), page))
     }
 }
 
@@ -243,7 +295,7 @@ impl TaskStateStore for MemoryStateStore {
 mod tests {
     use super::*;
     use crate::result::ResultMeta;
-    use crate::state::TaskState;
+    use crate::state::{TaskBucket, TaskState};
     use chrono::Utc;
     use serde_json::json;
     use std::time::Duration;
@@ -261,6 +313,7 @@ mod tests {
             args_repr: Some("(2, 3)".into()),
             kwargs_repr: Some("{}".into()),
             retries: Some(0),
+            eta: None,
             result_repr: None,
             exception: None,
             traceback: None,
@@ -416,5 +469,75 @@ mod tests {
         assert_eq!(r.result_repr.as_deref(), Some("5"));
         assert_eq!(r.exception, None);
         assert_eq!(r.finished_at, before.finished_at);
+    }
+
+    #[tokio::test]
+    async fn queued_creates_pending_and_never_overwrites() {
+        let s = MemoryStateStore::new();
+        s.record(&ev("a", TaskEventKind::Queued)).await.unwrap();
+        let r = s.get("a").await.unwrap().unwrap();
+        assert_eq!(
+            (r.state, r.name.as_deref()),
+            (TaskState::Pending, Some("t.add"))
+        );
+        s.record(&ev("a", TaskEventKind::Started)).await.unwrap();
+        s.record(&ev("a", TaskEventKind::Queued)).await.unwrap();
+        assert_eq!(s.get("a").await.unwrap().unwrap().state, TaskState::Started);
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_bucket_newest_first() {
+        let s = MemoryStateStore::new();
+        let eta = Some(Utc::now());
+        s.record(&TaskEvent {
+            eta,
+            ..ev("held", TaskEventKind::Received)
+        })
+        .await
+        .unwrap();
+        s.record(&TaskEvent {
+            eta,
+            retries: Some(1),
+            ..ev("retry", TaskEventKind::Received)
+        })
+        .await
+        .unwrap();
+        s.record(&ev("run", TaskEventKind::Received)).await.unwrap();
+        s.record(&ev("done", TaskEventKind::Succeeded))
+            .await
+            .unwrap();
+        // A held message received again without an ETA runs now.
+        s.record(&ev("held2", TaskEventKind::Received))
+            .await
+            .unwrap();
+        s.record(&TaskEvent {
+            eta,
+            ..ev("held2", TaskEventKind::Received)
+        })
+        .await
+        .unwrap();
+        s.record(&ev("held2", TaskEventKind::Received))
+            .await
+            .unwrap();
+        let ids = |p: (usize, Vec<TaskRecord>)| {
+            (p.0, p.1.into_iter().map(|r| r.task_id).collect::<Vec<_>>())
+        };
+        let b = |b| s.list(Some(b), 0, 10);
+        assert_eq!(
+            ids(b(TaskBucket::Scheduled).await.unwrap()),
+            (1, vec!["held".into()])
+        );
+        assert_eq!(
+            ids(b(TaskBucket::Retry).await.unwrap()),
+            (1, vec!["retry".into()])
+        );
+        assert_eq!(
+            ids(b(TaskBucket::Running).await.unwrap()),
+            (2, vec!["held2".into(), "run".into()])
+        );
+        assert_eq!(
+            ids(s.list(None, 1, 2).await.unwrap()),
+            (5, vec!["done".into(), "run".into()])
+        );
     }
 }

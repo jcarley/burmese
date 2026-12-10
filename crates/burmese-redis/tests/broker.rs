@@ -411,3 +411,45 @@ async fn empty_delivery_tag_is_dropped_not_recorded() {
     assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
     assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn queue_reader_pages_across_priority_lists_without_consuming() {
+    use burmese_core::traits::QueueReader;
+    use burmese_redis::RedisQueueReader;
+    let (_g, _broker, mut c) = setup().await;
+    let cfg = RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    };
+    let msg = |id: &str| {
+        fixture("messages/add.json").replacen(r#""id": "00000000"#, &format!(r#""id": "{id}"#), 1)
+    };
+    // Producers LPUSH: the newest is at index 0.
+    for (key, id) in [
+        ("q", "p0old"),
+        ("q", "p0new"),
+        ("q\x06\x163", "p3"),
+        ("q\x06\x169", "p9"),
+    ] {
+        let _: () = c.lpush(key, msg(id)).await.unwrap();
+    }
+    let _: () = c.lpush("q\x06\x163", "garbage").await.unwrap();
+    let reader = RedisQueueReader::connect(cfg).await.unwrap();
+    let qs = ["q".to_string()];
+    let ids = |page: &[burmese_core::traits::QueuedMessage]| -> Vec<String> {
+        page.iter()
+            .map(|m| m.message.id.split('-').next().unwrap().to_string())
+            .collect()
+    };
+    let (total, page) = reader.peek(&qs, 0, 10).await.unwrap();
+    assert_eq!(total, 5);
+    assert_eq!(ids(&page), ["p0new", "p0old", "p3", "p9"]);
+    assert!(page.iter().all(|m| m.queue == "q"));
+    // A page that starts inside one list and ends inside another.
+    let (_, page) = reader.peek(&qs, 1, 2).await.unwrap();
+    assert_eq!(ids(&page), ["p0old"]); // the garbage entry is left out
+    let (_, page) = reader.peek(&qs, 4, 10).await.unwrap();
+    assert_eq!(ids(&page), ["p9"]);
+    let left: usize = c.llen("q").await.unwrap();
+    assert_eq!(left, 2);
+}

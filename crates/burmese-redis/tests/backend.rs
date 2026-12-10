@@ -5,8 +5,10 @@
 //! test also needs `BURMESE_PY` (the repo venv python with Celery 5.7; `make test-rust`).
 use burmese_core::memory::MemoryStateStore;
 use burmese_core::result::{ExceptionInfo, ResultMeta};
-use burmese_core::state::TaskState;
-use burmese_core::traits::{ResultBackend, StoreOutcome, TaskEvent, TaskEventKind, TaskStateStore};
+use burmese_core::state::{TaskBucket, TaskState};
+use burmese_core::traits::{
+    ResultBackend, StoreOutcome, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore,
+};
 use burmese_redis::{RedisConfig, RedisResultBackend, RedisStateStore};
 use chrono::{TimeZone, Utc};
 use futures_util::StreamExt;
@@ -232,6 +234,7 @@ fn ev(id: &str, kind: TaskEventKind) -> TaskEvent {
         args_repr: Some("(2, 3)".into()),
         kwargs_repr: Some("{}".into()),
         retries: Some(0),
+        eta: None,
         result_repr: None,
         exception: None,
         traceback: None,
@@ -298,6 +301,55 @@ async fn state_store_trims_old_index_entries() {
         .unwrap();
     let members: Vec<String> = c.zrange("burmese:tasks", 0, -1).await.unwrap();
     assert_eq!(members, vec!["fresh".to_string()]);
+}
+
+#[tokio::test]
+async fn bucket_sets_follow_the_record_and_are_trimmed() {
+    let (_g, mut c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    let in_set = |c: &mut redis::aio::MultiplexedConnection, b: &str| {
+        let key = format!("burmese:tasks:{b}");
+        let mut c = c.clone();
+        async move {
+            let m: Vec<String> = c.zrange(key, 0, -1).await.unwrap();
+            m
+        }
+    };
+    s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
+    assert_eq!(in_set(&mut c, "RUNNING").await, vec!["a".to_string()]);
+    s.record(&ev("a", TaskEventKind::Succeeded)).await.unwrap();
+    assert!(in_set(&mut c, "RUNNING").await.is_empty());
+    assert_eq!(in_set(&mut c, "SUCCESS").await, vec!["a".to_string()]);
+
+    // Expired entries go on the next write, and on a read.
+    let _: () = c
+        .zadd("burmese:tasks:FAILURE", "ancient", 1000.0)
+        .await
+        .unwrap();
+    s.record(&ev("b", TaskEventKind::Received)).await.unwrap();
+    assert!(in_set(&mut c, "FAILURE").await.is_empty());
+    let _: () = c
+        .zadd("burmese:tasks:FAILURE", "ancient", 1000.0)
+        .await
+        .unwrap();
+    let (n, page) = s.list(Some(TaskBucket::Failure), 0, 50).await.unwrap();
+    assert_eq!((n, page.len()), (0, 0));
+    assert!(in_set(&mut c, "FAILURE").await.is_empty());
+
+    // An index entry whose hash is gone (expired) is left out of the page.
+    let now = Utc::now().timestamp_millis() as f64;
+    let _: () = c.zadd("burmese:tasks:SUCCESS", "gone", now).await.unwrap();
+    let (n, page) = s.list(Some(TaskBucket::Success), 0, 50).await.unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(
+        page.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+        ["a"]
+    );
+
+    // A stale entry (left by a worker without bucket sets) is not shown.
+    let _: () = c.zadd("burmese:tasks:RUNNING", "a", now).await.unwrap();
+    let (_, page) = s.list(Some(TaskBucket::Running), 0, 50).await.unwrap();
+    assert!(page.iter().all(|r| r.task_id != "a"));
 }
 
 #[tokio::test]
@@ -426,6 +478,48 @@ async fn state_store_matches_memory_store() {
             ],
         ),
         (
+            // Held until its ETA, then run.
+            "held",
+            vec![
+                TaskEvent {
+                    eta: Some(at(60)),
+                    ..full("held", Received, 1)
+                },
+                full("held", Started, 60),
+            ],
+        ),
+        (
+            // A retry waiting out its countdown.
+            "retry_wait",
+            vec![
+                full("retry_wait", Received, 1),
+                full("retry_wait", Retried, 2),
+                TaskEvent {
+                    retries: Some(1),
+                    eta: Some(at(30)),
+                    ..full("retry_wait", Received, 3)
+                },
+            ],
+        ),
+        (
+            "queued_first",
+            vec![
+                TaskEvent {
+                    eta: Some(at(9)),
+                    ..full("queued_first", Queued, 1)
+                },
+                full("queued_first", Received, 2),
+            ],
+        ),
+        (
+            "queued_late",
+            vec![
+                full("queued_late", Received, 1),
+                full("queued_late", Started, 2),
+                full("queued_late", Queued, 3),
+            ],
+        ),
+        (
             // countdown=0: the next attempt succeeds before this one's Retried.
             "late_retried",
             vec![
@@ -468,6 +562,23 @@ async fn state_store_matches_memory_store() {
             );
         }
     }
+    // Same buckets (ids sorted: both stores order by last update, but Redis
+    // in ms, so events in the same ms may tie).
+    for b in std::iter::once(None).chain(TaskBucket::ALL.map(Some)) {
+        let ids = |(n, rs): (usize, Vec<TaskRecord>)| {
+            let mut ids: Vec<String> = rs.into_iter().map(|r| r.task_id).collect();
+            ids.sort();
+            (n, ids)
+        };
+        assert_eq!(
+            ids(redis_store.list(b, 0, 100).await.unwrap()),
+            ids(mem.list(b, 0, 100).await.unwrap()),
+            "{b:?}"
+        );
+    }
+    let page = |b| redis_store.list(Some(b), 0, 100);
+    assert_eq!(page(TaskBucket::Retry).await.unwrap().0, 2);
+    assert_eq!(page(TaskBucket::Running).await.unwrap().0, 4);
     let r = redis_store.get("retry_reordered").await.unwrap().unwrap();
     assert_eq!((r.state, r.retries), (TaskState::Received, 1));
     let r = redis_store.get("late_retried").await.unwrap().unwrap();

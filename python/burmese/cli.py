@@ -251,32 +251,20 @@ def _app_receivers(signal: Any) -> list[Any]:
     return found
 
 
-def worker_config(
-    args: argparse.Namespace, conf: Any, queues: Any = None
-) -> dict[str, Any]:
-    """The config dict for ``_native.run_worker`` from the CLI and ``app.conf``.
+def redis_config(conf: Any, queues: Any = None) -> dict[str, Any]:
+    """The queues, broker and result backend settings from ``app.conf``.
 
-    ``queues`` are the names to consume when ``-Q`` isn't given: Celery's
-    ``app.amqp.queues`` (``task_queues``, else ``task_default_queue``).
+    Shared by the worker and the dashboard, so both use the same Redis keys
+    and task-record TTL. ``queues`` are the queue names (Celery's
+    ``app.amqp.queues``); empty means ``task_default_queue``.
     """
     transport = dict(conf.broker_transport_options or {})
     _check_transport_options(transport)
-    if args.queues:
-        names = [q.strip() for q in args.queues.split(",")]
-    else:
-        names = list(queues) if queues else [conf.task_default_queue]
+    names = list(queues) if queues else [conf.task_default_queue]
     names = list(dict.fromkeys(q for q in names if q))  # dedupe, keep order
     priority_steps = transport.get("priority_steps")
     return {
-        "app": args.app,
-        "python": sys.executable,
-        "cwd": os.getcwd(),
-        "concurrency": args.concurrency or conf.worker_concurrency or None,
-        "processes": args.processes,
-        "threads": args.threads,
-        "start_method": args.start_method,
         "queues": names,
-        "hostname": _expand_hostname(args.hostname) if args.hostname else None,
         "broker_url": conf.broker_url,
         "result_backend": conf.result_backend or None,
         "visibility_timeout": _seconds(transport.get("visibility_timeout")),
@@ -290,6 +278,29 @@ def worker_config(
         "result_socket_timeout": _seconds(conf.redis_socket_timeout),
         "result_socket_connect_timeout": _seconds(conf.redis_socket_connect_timeout),
         "result_expires": _seconds(conf.result_expires),
+    }
+
+
+def worker_config(
+    args: argparse.Namespace, conf: Any, queues: Any = None
+) -> dict[str, Any]:
+    """The config dict for ``_native.run_worker`` from the CLI and ``app.conf``.
+
+    ``queues`` are the names to consume when ``-Q`` isn't given: Celery's
+    ``app.amqp.queues`` (``task_queues``, else ``task_default_queue``).
+    """
+    if args.queues:
+        queues = [q.strip() for q in args.queues.split(",")]
+    return {
+        **redis_config(conf, queues),
+        "app": args.app,
+        "python": sys.executable,
+        "cwd": os.getcwd(),
+        "concurrency": args.concurrency or conf.worker_concurrency or None,
+        "processes": args.processes,
+        "threads": args.threads,
+        "start_method": args.start_method,
+        "hostname": _expand_hostname(args.hostname) if args.hostname else None,
         "max_memory_per_child": conf.worker_max_memory_per_child,
         "max_tasks_per_child": conf.worker_max_tasks_per_child,
         # Celery 5.3+: unset falls back to broker_connection_retry.

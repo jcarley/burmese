@@ -84,6 +84,18 @@ impl WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// The result backend's Redis settings: the broker's, with its own URL and
+    /// timeouts. `None` when no `result_backend` is set.
+    pub fn result_backend_config(&self) -> Option<burmese_redis::RedisConfig> {
+        let url = self.result_backend_url.clone()?;
+        Some(burmese_redis::RedisConfig {
+            url,
+            socket_timeout: self.result_socket_timeout,
+            socket_connect_timeout: self.result_socket_connect_timeout,
+            ..self.redis.clone()
+        })
+    }
+
     /// The launch deadline in effect: 60 s for a fork (the app is already
     /// loaded), 180 s for a spawned process (it imports the app itself).
     pub fn launch_timeout(&self) -> Duration {
