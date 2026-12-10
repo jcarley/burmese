@@ -47,7 +47,8 @@ def main(app_spec: str, socket_path: str) -> int:
     signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
 
-    sock.sendall(encode({"type": "zygote_hello", "pid": os.getpid(), "tasks": tasks}))
+    hello = {"type": "zygote_hello", "pid": os.getpid(), "tasks": tasks, "rss_kib": worker.peak_rss_kib()}
+    sock.sendall(encode(hello))
     children: dict[int, int] = {}  # pid -> worker_id
     buf = FrameBuffer()
     while True:

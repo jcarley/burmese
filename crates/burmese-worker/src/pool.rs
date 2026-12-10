@@ -15,7 +15,7 @@
 //! fails with Celery's `WorkerLostError`.
 use crate::config::{StartMethod, WorkerConfig};
 use crate::ipc::{FrameReader, Inbound, Outbound, parse_outcome};
-use crate::sizing::{memory_limit_kib, self_peak_rss_kib, system_memory_max};
+use crate::sizing::{MemoryLimit, self_rss_kib, system_memory_max};
 use async_trait::async_trait;
 use burmese_core::result::ExceptionInfo;
 use serde::Serialize;
@@ -268,12 +268,17 @@ struct State {
     zygote_restarting: bool,
     /// Indexed by worker_id.
     phases: Vec<Phase>,
+    /// Bumped on every launch, so a launch deadline only fires for its own launch.
+    launch_gen: Vec<u64>,
     failures: Vec<u32>,
     conns: HashMap<u64, Conn>,
     /// Exit statuses not yet consumed by a closed connection.
     exits: HashMap<u32, ExitStatus>,
     /// Spawn-mode worker processes alive.
     spawned: HashSet<u32>,
+    /// The per-process memory limit; a derived one is turned off once a
+    /// baseline (zygote or worker RSS at hello) shows it would always trip.
+    memory_limit: MemoryLimit,
 }
 
 impl State {
@@ -286,7 +291,6 @@ struct Inner {
     cfg: WorkerConfig,
     socket_dir: PathBuf,
     socket_path: PathBuf,
-    memory_limit_kib: Option<u64>,
     state: Mutex<State>,
     /// Woken on every state change someone may wait for.
     changed: Notify,
@@ -316,19 +320,24 @@ impl ProcessPool {
             }
         };
         let processes = cfg.sizing.processes.max(1);
+        let memory_limit = MemoryLimit::new(
+            cfg.max_memory_per_child_kib,
+            system_memory_max(),
+            self_rss_kib(),
+            processes,
+        );
+        if let MemoryLimit::Disabled { .. } = memory_limit {
+            tracing::warn!("memory limit {}", memory_limit.describe());
+        }
         let inner = Arc::new(Inner {
-            memory_limit_kib: memory_limit_kib(
-                cfg.max_memory_per_child_kib,
-                system_memory_max(),
-                self_peak_rss_kib(),
-                processes,
-            ),
             cfg: cfg.clone(),
             socket_dir,
             socket_path,
             state: Mutex::new(State {
                 phases: vec![Phase::Gone; processes],
+                launch_gen: vec![0; processes],
                 failures: vec![0; processes],
+                memory_limit,
                 ..State::default()
             }),
             changed: Notify::new(),
@@ -419,7 +428,12 @@ impl ProcessPool {
 
     /// The per-process peak-RSS limit in KiB, if any.
     pub fn memory_limit_kib(&self) -> Option<u64> {
-        self.inner.memory_limit_kib
+        self.memory_limit().kib()
+    }
+
+    /// The per-process memory limit and how it was set.
+    pub fn memory_limit(&self) -> MemoryLimit {
+        self.inner.lock().memory_limit
     }
 
     /// Connected worker processes, by worker_id.
@@ -626,12 +640,16 @@ impl Inner {
                     };
                     let _ = z.tx.send(frame.encode());
                     st.phases[wid] = Phase::Launching { pid: None };
+                    self.launch_deadline(st, wid);
                 }
                 // Launched once a new zygote is up.
                 None => st.phases[wid] = Phase::Gone,
             },
             StartMethod::Spawn => match spawn_worker(self, st, wid) {
-                Ok((pid, _)) => st.phases[wid] = Phase::Launching { pid: Some(pid) },
+                Ok((pid, _)) => {
+                    st.phases[wid] = Phase::Launching { pid: Some(pid) };
+                    self.launch_deadline(st, wid);
+                }
                 Err(e) => {
                     tracing::error!("could not start worker process {wid}: {e}");
                     st.phases[wid] = Phase::Gone;
@@ -640,6 +658,47 @@ impl Inner {
                 }
             },
         }
+    }
+
+    /// Arms the deadline of the launch just made for `wid`: a process that
+    /// hasn't said hello by then (the zygote died after forking it, it hangs
+    /// importing the app, ...) is killed and its slot relaunched with backoff.
+    /// Without it the slot would stay `Launching`, consuming nothing, forever.
+    fn launch_deadline(self: &Arc<Self>, st: &mut State, wid: usize) {
+        st.launch_gen[wid] += 1;
+        let generation = st.launch_gen[wid];
+        let timeout = self.cfg.launch_timeout();
+        let inner = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = inner.cancel.cancelled() => return,
+                () = tokio::time::sleep(timeout) => {}
+            }
+            let mut st = inner.lock();
+            let Phase::Launching { pid } = st.phases[wid] else {
+                return;
+            };
+            if st.launch_gen[wid] != generation {
+                return;
+            }
+            match pid {
+                Some(pid) => {
+                    tracing::error!(
+                        "worker {wid} (pid {pid}) did not start within {timeout:?}; killing it"
+                    );
+                    send_kill(pid);
+                }
+                None => tracing::error!(
+                    "worker {wid} was not forked within {timeout:?}; launching it again"
+                ),
+            }
+            // Its exit, when reported, matches no slot and is ignored.
+            st.phases[wid] = Phase::Gone;
+            st.failures[wid] += 1;
+            inner.launch_later(wid, backoff(st.failures[wid]));
+            drop(st);
+            inner.notify();
+        });
     }
 
     fn launch_later(self: &Arc<Self>, wid: usize, delay: Duration) {
@@ -656,11 +715,20 @@ impl Inner {
         });
     }
 
-    fn on_zygote_hello(&self, pid: u32, tasks: Vec<String>, tx: Writer) -> bool {
+    fn on_zygote_hello(
+        &self,
+        pid: u32,
+        tasks: Vec<String>,
+        rss_kib: Option<u64>,
+        tx: Writer,
+    ) -> bool {
         let mut st = self.lock();
         if st.zygote_pid != Some(pid) {
             tracing::warn!("ignoring unknown zygote (pid {pid})");
             return false;
+        }
+        if let Some(rss) = rss_kib {
+            check_baseline(&mut st, rss);
         }
         st.zygote = Some(ZygoteConn { pid, tx });
         st.tasks.get_or_insert(tasks);
@@ -729,12 +797,26 @@ impl Inner {
         wid: usize,
         pid: u32,
         tasks: Option<Vec<String>>,
+        rss_kib: Option<u64>,
         tx: Writer,
     ) -> Option<u64> {
         let mut st = self.lock();
         if wid >= st.phases.len() {
             tracing::warn!("ignoring worker with unknown id {wid} (pid {pid})");
             return None;
+        }
+        if let Phase::Launching {
+            pid: Some(expected),
+        } = st.phases[wid]
+            && expected != pid
+        {
+            // A launch that missed its deadline and was replaced: send it away
+            // (closing its socket makes it exit).
+            tracing::warn!("ignoring stale worker {wid} (pid {pid}; expected pid {expected})");
+            return None;
+        }
+        if let Some(rss) = rss_kib {
+            check_baseline(&mut st, rss);
         }
         if let Some(tasks) = tasks {
             st.tasks.get_or_insert(tasks);
@@ -776,6 +858,7 @@ impl Inner {
             ))
         });
         let mut st = self.lock();
+        let memory_limit = st.memory_limit.kib();
         let Some(conn) = st.conns.get_mut(&conn_id) else {
             return;
         };
@@ -787,7 +870,7 @@ impl Inner {
             let (wid, pid) = (conn.worker_id, conn.pid);
             let reason = if wants_drain {
                 Some("asked to be replaced".to_owned())
-            } else if let Some(limit) = self.memory_limit_kib.filter(|l| rss_kib > *l) {
+            } else if let Some(limit) = memory_limit.filter(|l| rss_kib > *l) {
                 Some(format!(
                     "peak RSS {rss_kib} KiB exceeds the {limit} KiB limit"
                 ))
@@ -868,6 +951,15 @@ impl Inner {
         }
         drop(st);
         self.notify();
+    }
+}
+
+/// Turns a derived memory limit off if it isn't above `rss` (a baseline).
+fn check_baseline(st: &mut State, rss_kib: u64) {
+    let before = st.memory_limit;
+    st.memory_limit = before.against_baseline(rss_kib);
+    if st.memory_limit != before {
+        tracing::warn!("memory limit {}", st.memory_limit.describe());
     }
 }
 
@@ -1190,8 +1282,12 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
     let cancel = inner.cancel.clone();
     let mut frames = FrameReader::new(rd);
     match next_frame(&cancel, &mut frames).await {
-        Some(Inbound::ZygoteHello { pid, tasks }) => {
-            if !inner.on_zygote_hello(pid, tasks, tx) {
+        Some(Inbound::ZygoteHello {
+            pid,
+            tasks,
+            rss_kib,
+        }) => {
+            if !inner.on_zygote_hello(pid, tasks, rss_kib, tx) {
                 return;
             }
             while let Some(frame) = next_frame(&cancel, &mut frames).await {
@@ -1214,8 +1310,9 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
             worker_id,
             pid,
             tasks,
+            rss_kib,
         }) => {
-            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, tx) else {
+            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, rss_kib, tx) else {
                 return;
             };
             while let Some(frame) = next_frame(&cancel, &mut frames).await {

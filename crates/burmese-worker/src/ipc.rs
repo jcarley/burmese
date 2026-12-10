@@ -22,6 +22,9 @@ pub enum Inbound {
     ZygoteHello {
         pid: u32,
         tasks: Vec<String>,
+        /// Peak RSS with the app loaded: every forked worker starts at least here.
+        #[serde(default)]
+        rss_kib: Option<u64>,
     },
     Forked {
         worker_id: usize,
@@ -38,6 +41,9 @@ pub enum Inbound {
         pid: u32,
         #[serde(default)]
         tasks: Option<Vec<String>>,
+        /// Peak RSS before running anything: this worker's baseline.
+        #[serde(default)]
+        rss_kib: Option<u64>,
     },
     Done {
         outcome: Value,
@@ -178,7 +184,8 @@ mod tests {
             Some(Inbound::Hello {
                 worker_id: 0,
                 pid: 7,
-                tasks: None
+                tasks: None,
+                rss_kib: None
             })
         );
         assert_eq!(

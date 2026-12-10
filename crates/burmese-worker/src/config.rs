@@ -44,6 +44,9 @@ pub struct WorkerConfig {
     pub max_memory_per_child_kib: Option<u64>,
     /// Celery `worker_max_tasks_per_child`.
     pub max_tasks_per_child: Option<u64>,
+    /// How long a launched worker process may take to say hello before it is
+    /// killed and relaunched; `None`: [`WorkerConfig::launch_timeout`]'s default.
+    pub launch_timeout: Option<Duration>,
     /// Celery `broker_connection_retry_on_startup`: retry the first connection.
     pub connection_retry_on_startup: bool,
     /// Celery `broker_connection_max_retries`; `None` retries forever.
@@ -69,9 +72,21 @@ impl WorkerConfig {
             shutdown_timeout: None,
             max_memory_per_child_kib: None,
             max_tasks_per_child: None,
+            launch_timeout: None,
             connection_retry_on_startup: true,
             connection_max_retries: Some(100),
         }
+    }
+}
+
+impl WorkerConfig {
+    /// The launch deadline in effect: 60 s for a fork (the app is already
+    /// loaded), 180 s for a spawned process (it imports the app itself).
+    pub fn launch_timeout(&self) -> Duration {
+        self.launch_timeout.unwrap_or(match self.start_method {
+            StartMethod::Fork => Duration::from_secs(60),
+            StartMethod::Spawn => Duration::from_secs(180),
+        })
     }
 }
 
@@ -102,5 +117,16 @@ mod tests {
         assert!(cfg.hostname.starts_with("burmese@") && cfg.hostname.len() > 8);
         assert_eq!(cfg.restore_interval, Duration::from_secs(10));
         assert_eq!(cfg.sizing.threads, 8);
+        assert_eq!(cfg.launch_timeout(), Duration::from_secs(60));
+        let spawn = WorkerConfig {
+            start_method: StartMethod::Spawn,
+            ..cfg.clone()
+        };
+        assert_eq!(spawn.launch_timeout(), Duration::from_secs(180));
+        let set = WorkerConfig {
+            launch_timeout: Some(Duration::from_secs(3)),
+            ..cfg
+        };
+        assert_eq!(set.launch_timeout(), Duration::from_secs(3));
     }
 }

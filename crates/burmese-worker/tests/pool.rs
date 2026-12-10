@@ -254,6 +254,54 @@ async fn spawn_start_method_works() {
     stop(pool).await;
 }
 
+/// A worker that never says hello (here: its first launch hangs) is killed at
+/// the launch deadline and relaunched, instead of holding its slot forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stuck_launch_is_killed_and_relaunched() {
+    let Some(mut cfg) = config(2, 1) else { return };
+    let dir = std::env::temp_dir().join(format!("burmese-stuck-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("stuck-pid");
+    let _ = std::fs::remove_file(&marker);
+    let wrapper = dir.join("python");
+    // Worker 1's first process records its pid and hangs; everything else is
+    // the real interpreter.
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" --worker-id 1 \"*)\n  if [ ! -e '{m}' ]; then \
+             echo $$ > '{m}'; exec sleep 600; fi;;\nesac\nexec '{py}' \"$@\"\n",
+            m = marker.display(),
+            py = cfg.python.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    cfg.python = wrapper;
+    cfg.start_method = StartMethod::Spawn;
+    cfg.launch_timeout = Some(Duration::from_secs(5));
+    let pool = start(&cfg).await;
+    timeout(T, async {
+        while pool.workers().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("worker 1 is relaunched after its stuck launch");
+    let stuck: u64 = std::fs::read_to_string(&marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(wait_dead(stuck).await, "the stuck process was killed");
+    stop(pool).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_app_fails_start() {
     let Some(mut cfg) = config(1, 1) else { return };

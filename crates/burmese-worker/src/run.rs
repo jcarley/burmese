@@ -19,6 +19,7 @@ use crate::config::{StartMethod, WorkerConfig};
 use crate::consumer::Consumer;
 use crate::error::WorkerError;
 use crate::pool::{Executor, ProcessPool};
+use crate::sizing::MemoryLimit;
 use burmese_core::disabled::DisabledBackend;
 use burmese_core::traits::{Broker, ResultBackend, TaskStateStore};
 use burmese_redis::{RedisBroker, RedisConfig, RedisResultBackend, RedisStateStore};
@@ -171,9 +172,8 @@ pub fn user_task_count<'a>(names: impl IntoIterator<Item = &'a String>) -> usize
 }
 
 /// The startup banner, one line per item.
-pub fn banner(cfg: &WorkerConfig, memory_limit_kib: Option<u64>, tasks: usize) -> Vec<String> {
+pub fn banner(cfg: &WorkerConfig, memory_limit: MemoryLimit, tasks: usize) -> Vec<String> {
     let s = &cfg.sizing;
-    let memory = memory_limit_kib.map_or_else(|| "none".to_string(), |k| format!("{k} KiB"));
     let start = match cfg.start_method {
         StartMethod::Fork => "fork",
         StartMethod::Spawn => "spawn",
@@ -187,7 +187,7 @@ pub fn banner(cfg: &WorkerConfig, memory_limit_kib: Option<u64>, tasks: usize) -
             "  concurrency:  {} × {} (processes × threads), {} concurrent tasks",
             s.processes, s.threads, s.concurrency
         ),
-        format!("  memory limit: {memory} per process"),
+        format!("  memory limit: {}", memory_limit.describe()),
         format!("  start method: {start}"),
         format!("  tasks:        {tasks} registered"),
     ]
@@ -229,7 +229,7 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
     } = started;
 
     let tasks = user_task_count(pool.registered());
-    for line in banner(&cfg, pool.memory_limit_kib(), tasks) {
+    for line in banner(&cfg, pool.memory_limit(), tasks) {
         tracing::info!(target: BANNER_TARGET, "{line}");
     }
 
@@ -303,7 +303,7 @@ mod tests {
             threads: 3,
             concurrency: 5,
         };
-        let text = banner(&cfg, None, 14).join("\n");
+        let text = banner(&cfg, MemoryLimit::None, 14).join("\n");
         assert!(text.contains("burmese@box"), "{text}");
         assert!(text.contains("celery, low"), "{text}");
         assert!(text.contains("2 × 3"), "{text}");
@@ -313,8 +313,14 @@ mod tests {
         assert!(text.contains("14 registered"), "{text}");
 
         cfg.start_method = StartMethod::Spawn;
-        let text = banner(&cfg, Some(204_800), 1).join("\n");
+        let text = banner(&cfg, MemoryLimit::Explicit(204_800), 1).join("\n");
         assert!(text.contains("204800 KiB per process"), "{text}");
+        let off = MemoryLimit::Disabled {
+            derived: 100,
+            baseline: 200,
+        };
+        let text = banner(&cfg, off, 1).join("\n");
+        assert!(text.contains("memory limit: off"), "{text}");
         assert!(text.contains("start method: spawn"), "{text}");
     }
 

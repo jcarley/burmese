@@ -90,7 +90,12 @@ def serve(app: Any, socket_path: str, worker_id: int, threads: int, tasks: list[
             except OSError:
                 pass  # supervisor gone; we're about to see EOF
 
-    hello: dict[str, Any] = {"type": "hello", "worker_id": worker_id, "pid": os.getpid()}
+    hello: dict[str, Any] = {
+        "type": "hello",
+        "worker_id": worker_id,
+        "pid": os.getpid(),
+        "rss_kib": peak_rss_kib(),  # baseline: the app it was forked (or spawned) with
+    }
     if tasks is not None:  # spawned workers stand in for the zygote's hello
         hello["tasks"] = tasks
     send(hello)

@@ -189,7 +189,11 @@ class Zygote(Child):
         assert forked["type"] == "forked", forked
         assert forked["worker_id"] == worker_id
         w = self.server.worker(worker_id)
-        assert w.hello == {"type": "hello", "worker_id": worker_id, "pid": forked["pid"]}
+        hello = dict(w.hello)
+        rss = hello.pop("rss_kib")
+        assert hello == {"type": "hello", "worker_id": worker_id, "pid": forked["pid"]}
+        # Its baseline: the zygote's app, shared copy-on-write, counts from the start.
+        assert isinstance(rss, int) and rss > 1024
         return w
 
 
@@ -211,6 +215,7 @@ def done(conn, timeout=10):
 def test_zygote_hello_lists_tasks(zygote):
     assert zygote.hello["pid"] == zygote.proc.pid
     assert "sampleapp.tasks.add" in zygote.hello["tasks"]
+    assert isinstance(zygote.hello["rss_kib"], int) and zygote.hello["rss_kib"] > 1024
 
 
 def test_zygote_is_single_threaded(zygote):

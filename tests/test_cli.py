@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -326,6 +327,27 @@ def test_launcher_execs_into_slim_supervisor(burmese):
     # The config (with the broker URL, which may hold credentials) isn't on argv.
     assert not any("redis://" in a for a in cmdline), cmdline
     assert _tasks().add.delay(1, 2).get(timeout=15) == 3
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="cgroup memory limits are Linux-only")
+def test_derived_memory_limit_below_baseline_does_not_churn(burmese, tmp_path):
+    # A cgroup whose memory.max leaves each process less than the app itself:
+    # the derived limit would re-fork every worker after every task.
+    root = tmp_path / "cgroup"
+    root.mkdir()
+    (root / "memory.max").write_text(f"{64 * 2**20}\n")
+    proc = burmese(
+        concurrency=None,
+        extra_args=["--processes", "2", "--threads", "1"],
+        extra_env={"BURMESE_CGROUP_ROOT": str(root)},
+    )
+    t = _tasks()
+    for i in range(6):
+        assert t.add.delay(i, i).get(timeout=15) == 2 * i
+    log = _log(proc)
+    assert "memory limit: off" in log, log
+    assert "draining worker" not in log, log
+    assert len(re.findall(r"worker \d+ ready \(pid", log)) == 2, log  # never re-forked
 
 
 def test_consumes_task_queues_without_q(burmese):

@@ -127,10 +127,97 @@ fn proc_self_cgroup() -> String {
     std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()
 }
 
+/// The per-process peak-RSS limit in effect.
+///
+/// A worker's `ru_maxrss` includes the app it was forked with (the zygote's
+/// heap, shared copy-on-write) from its first moment. A limit derived from
+/// `memory.max` that isn't above that baseline would drain and re-fork every
+/// worker after every job, so it is turned off (with a warning) instead:
+/// [`MemoryLimit::against_baseline`]. An explicit `worker_max_memory_per_child`
+/// is always used as given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryLimit {
+    /// No `worker_max_memory_per_child` and no cgroup memory limit.
+    #[default]
+    None,
+    /// `worker_max_memory_per_child` (KiB).
+    Explicit(u64),
+    /// `(0.8 × memory.max − supervisor RSS) / processes` (KiB).
+    Derived(u64),
+    /// Derived, but not above a worker's baseline RSS (KiB): off.
+    Disabled { derived: u64, baseline: u64 },
+}
+
+impl MemoryLimit {
+    /// The limit before any worker's baseline is known ([`memory_limit_kib`]).
+    pub fn new(
+        max_memory_per_child: Option<u64>,
+        memory_max: Option<u64>,
+        supervisor_rss_kib: u64,
+        processes: usize,
+    ) -> Self {
+        match (
+            max_memory_per_child,
+            memory_limit_kib(None, memory_max, supervisor_rss_kib, processes),
+        ) {
+            (Some(kib), _) => Self::Explicit(kib),
+            (None, None) => Self::None,
+            (None, Some(0)) => Self::Disabled {
+                derived: 0,
+                baseline: supervisor_rss_kib,
+            },
+            (None, Some(kib)) => Self::Derived(kib),
+        }
+    }
+
+    /// Checks a derived limit against a worker's (or the zygote's) RSS once
+    /// the app is loaded: not above it, the limit is turned off.
+    #[must_use]
+    pub fn against_baseline(self, baseline_kib: u64) -> Self {
+        match self {
+            Self::Derived(derived) if derived <= baseline_kib => Self::Disabled {
+                derived,
+                baseline: baseline_kib,
+            },
+            other => other,
+        }
+    }
+
+    /// The limit workers are drained at, if any.
+    pub fn kib(self) -> Option<u64> {
+        match self {
+            Self::Explicit(kib) | Self::Derived(kib) => Some(kib),
+            Self::None | Self::Disabled { .. } => None,
+        }
+    }
+
+    /// For the banner and logs.
+    pub fn describe(self) -> String {
+        match self {
+            Self::None => "none".into(),
+            Self::Explicit(kib) => format!("{kib} KiB per process (worker_max_memory_per_child)"),
+            Self::Derived(kib) => format!("{kib} KiB per process (from the cgroup memory.max)"),
+            Self::Disabled { derived, baseline } => format!(
+                "off: the {derived} KiB per process derived from the cgroup memory.max is not \
+                 above a worker's {baseline} KiB baseline, so every task would re-fork its \
+                 worker; give the container more memory, run fewer --processes, or set \
+                 worker_max_memory_per_child"
+            ),
+        }
+    }
+}
+
+/// Where the cgroup v2 hierarchy is mounted: `BURMESE_CGROUP_ROOT`, else
+/// [`CGROUP_ROOT`] (hybrid hosts mount it at `/sys/fs/cgroup/unified`).
+fn cgroup_root() -> PathBuf {
+    std::env::var_os("BURMESE_CGROUP_ROOT")
+        .map_or_else(|| PathBuf::from(CGROUP_ROOT), PathBuf::from)
+}
+
 /// The container's CPU limit (Linux only).
 pub fn system_cpu_limit() -> Option<f64> {
     if cfg!(target_os = "linux") {
-        resolve_cpu_limit(Path::new(CGROUP_ROOT), &proc_self_cgroup())
+        resolve_cpu_limit(&cgroup_root(), &proc_self_cgroup())
     } else {
         None
     }
@@ -139,7 +226,7 @@ pub fn system_cpu_limit() -> Option<f64> {
 /// The container's memory limit in bytes (Linux only).
 pub fn system_memory_max() -> Option<u64> {
     if cfg!(target_os = "linux") {
-        resolve_memory_max(Path::new(CGROUP_ROOT), &proc_self_cgroup())
+        resolve_memory_max(&cgroup_root(), &proc_self_cgroup())
     } else {
         None
     }
@@ -150,8 +237,30 @@ pub fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-/// Peak RSS of this (supervisor) process in KiB. `ru_maxrss` is KiB on Linux
-/// and bytes on macOS.
+/// Current RSS of this (supervisor) process in KiB, from `/proc/self/statm`;
+/// the peak where that isn't available.
+///
+/// Not the peak on Linux: `ru_maxrss` survives `exec`, so it would count the
+/// launcher's app, which `burmese worker` loaded before re-exec'ing into the
+/// supervisor.
+pub fn self_rss_kib() -> u64 {
+    statm_rss_kib(&std::fs::read_to_string("/proc/self/statm").unwrap_or_default())
+        .unwrap_or_else(self_peak_rss_kib)
+}
+
+/// The resident size from `/proc/<pid>/statm` contents (pages) in KiB.
+fn statm_rss_kib(statm: &str) -> Option<u64> {
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(page)
+        .ok()
+        .filter(|&p| p > 0)
+        .map(|p| pages * p / 1024)
+}
+
+/// Peak RSS of this process in KiB. `ru_maxrss` is KiB on Linux and bytes on
+/// macOS.
 pub fn self_peak_rss_kib() -> u64 {
     // SAFETY: getrusage only writes into the zeroed struct we pass.
     let maxrss = unsafe {
@@ -351,6 +460,65 @@ mod tests {
         // No /proc/self/cgroup (or v1 only): the mount root.
         assert_eq!(resolve_memory_max(&d.0, ""), Some(256 << 20));
         assert_eq!(resolve_cpu_limit(&d.0, ""), None);
+    }
+
+    #[test]
+    fn statm_parsing() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        assert_eq!(statm_rss_kib("1000 25 3 1 0 9 0\n"), Some(25 * page / 1024));
+        assert_eq!(statm_rss_kib(""), None);
+        assert_eq!(statm_rss_kib("1000 lots"), None);
+        assert!(self_rss_kib() > 0);
+    }
+
+    #[test]
+    fn explicit_memory_limit_is_used_as_given() {
+        let l = MemoryLimit::new(Some(10), Some(1 << 30), 50_000, 2);
+        assert_eq!(l, MemoryLimit::Explicit(10));
+        // Even below a worker's baseline: the user asked for it.
+        assert_eq!(l.against_baseline(200_000), MemoryLimit::Explicit(10));
+        assert_eq!(l.kib(), Some(10));
+    }
+
+    #[test]
+    fn derived_memory_limit_above_baseline_is_kept() {
+        let l = MemoryLimit::new(None, Some(1 << 30), 50_000, 2);
+        assert_eq!(l, MemoryLimit::Derived((838_860 - 50_000) / 2));
+        assert_eq!(l.against_baseline(100_000), l);
+        assert_eq!(l.kib(), Some((838_860 - 50_000) / 2));
+    }
+
+    #[test]
+    fn derived_memory_limit_not_above_baseline_is_disabled() {
+        // 250 MB app, 1 GiB, 4 processes: (819 - 250) / 4 = 142 MB < 250 MB.
+        let l = MemoryLimit::new(None, Some(1 << 30), 0, 4);
+        let off = l.against_baseline(256_000);
+        assert_eq!(
+            off,
+            MemoryLimit::Disabled {
+                derived: 838_860 / 4,
+                baseline: 256_000
+            }
+        );
+        assert_eq!(off.kib(), None, "disabled: no worker is drained for memory");
+        assert!(off.describe().contains("off"), "{}", off.describe());
+        // Equal counts too: every job would drain it.
+        assert!(matches!(
+            l.against_baseline(838_860 / 4),
+            MemoryLimit::Disabled { .. }
+        ));
+        // Once disabled, it stays disabled.
+        assert_eq!(off.against_baseline(1), off);
+    }
+
+    #[test]
+    fn zero_derived_memory_limit_is_disabled() {
+        // 0.8 × memory.max below the supervisor's RSS leaves nothing.
+        let l = MemoryLimit::new(None, Some(1 << 20), 50_000, 2);
+        assert_eq!(l.kib(), None);
+        assert!(matches!(l, MemoryLimit::Disabled { derived: 0, .. }));
+        assert_eq!(MemoryLimit::new(None, None, 50_000, 2), MemoryLimit::None);
+        assert_eq!(MemoryLimit::None.against_baseline(5), MemoryLimit::None);
     }
 
     #[test]
