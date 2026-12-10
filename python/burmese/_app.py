@@ -43,7 +43,7 @@ def setup_logging(app: Celery, loglevel: str) -> None:
     logger nobody configured (no handlers, e.g. no Django ``LOGGING`` for
     it), log to stderr at ``loglevel`` in Celery's formats; the supervisor
     forwards children's stderr to its own log. Unlike Celery, a root logger
-    the app already configured is left alone.
+    or ``celery.task`` logger the app already configured is left alone.
     """
     import logging
 
@@ -63,8 +63,12 @@ def setup_logging(app: Celery, loglevel: str) -> None:
     root.addHandler(handler)
     root.setLevel(level)
 
-    # Celery's task logger: its own handler and format (task name and id).
+    # Celery's task logger: its own handler and format (task name and id),
+    # unless the app gave it a handler (Celery's `_is_configured`), which would
+    # print every task log line twice.
     task_logger = logging.getLogger("celery.task")
+    if any(not isinstance(h, logging.NullHandler) for h in task_logger.handlers):
+        return
     task_handler = logging.StreamHandler(sys.stderr)
     task_handler.setFormatter(TaskFormatter(app.conf.worker_task_log_format))
     task_logger.addHandler(task_handler)

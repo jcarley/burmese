@@ -373,6 +373,16 @@ def test_task_logger_info_shown_at_info_level(burmese):
     assert line in shown[0] and "INFO" in shown[0], shown
 
 
+def test_app_configured_task_logger_logs_each_line_once(burmese):
+    proc = burmese(extra_env={"BURMESE_TEST_TASK_LOGGING": "1"})
+    assert _tasks().log_info.delay("once-only").get(timeout=15) == "once-only"
+    wait_for(lambda: "task says once-only" in _log(proc), timeout=5)
+    stop_worker(proc)
+    log = _log(proc)
+    assert log.count("task says once-only") == 1, log
+    assert "app-task-log: task says once-only" in log, log
+
+
 def test_task_logger_info_hidden_at_warning_level(burmese):
     proc = burmese(extra_args=["-l", "warning"])
     assert _tasks().log_info.delay("quiet-please").get(timeout=15) == "quiet-please"

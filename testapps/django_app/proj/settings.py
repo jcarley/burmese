@@ -59,3 +59,12 @@ if "BURMESE_TEST_TASK_QUEUES" in os.environ:
     from kombu import Queue
 
     CELERY_TASK_QUEUES = [Queue(q) for q in os.environ["BURMESE_TEST_TASK_QUEUES"].split(",")]
+if os.environ.get("BURMESE_TEST_TASK_LOGGING") == "1":
+    # celery.task configured by the app, root logger left alone.
+    LOGGING = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"app": {"format": "app-task-log: %(message)s"}},
+        "handlers": {"stderr": {"class": "logging.StreamHandler", "formatter": "app"}},
+        "loggers": {"celery.task": {"handlers": ["stderr"], "level": "INFO", "propagate": False}},
+    }

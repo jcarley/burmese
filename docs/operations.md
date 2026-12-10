@@ -104,7 +104,7 @@ Celery's formats, so `get_task_logger(__name__).info(...)` in a task shows as
 it does under `celery worker -l info`; the supervisor forwards child output to
 its own log (lines over 64 KiB are split). This happens only when
 `worker_hijack_root_logger` is true (the default) and the app hasn't
-configured the root logger itself (e.g. through Django's `LOGGING`).
+configured the root logger itself (e.g. through Django's `LOGGING`). A `celery.task` logger the app gave its own handler is left alone too, so task lines aren't printed twice.
 
 ## Startup and failures
 

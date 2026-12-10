@@ -15,6 +15,8 @@ The final review of iterations 0–1 left these four items open. They didn't blo
 
 ## 2. Task log lines can show up twice
 
+**Done (2026-12-10):** a `celery.task` logger with its own (non-null) handler is left alone. Like Celery's `_is_configured`, only that logger's own handlers count, not its parents'.
+
 - **Where:** `python/burmese/_app.py`, `setup_logging`.
 - **Problem:** A handler is added to the `celery.task` logger without first checking whether one is already there. Celery does that check (`_is_configured`). An app that configures `celery.task` in Django `LOGGING` but leaves the root logger alone gets every task log line twice.
 - **Fix:** Only add the `celery.task` handler when that logger (and its parents up to root) has no handlers yet, the way Celery does.
