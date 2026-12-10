@@ -6,14 +6,14 @@
 use crate::RedisConfig;
 use crate::client;
 use crate::keys::{UNACKED, UNACKED_INDEX, brpop_keys, queue_of_key};
-use crate::restore::{self, RestoreError};
+use crate::restore::{self, RestoreError, now_secs};
 use async_trait::async_trait;
 use burmese_core::protocol::parse_envelope;
 use burmese_core::traits::{Broker, BrokerError, Delivery, DeliveryTag};
 use redis::aio::{ConnectionManager, MultiplexedConnection};
 use redis::{RedisError, Value as RValue};
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tracing::{error, warn};
 
 /// Attempts at writing the unacked record after a pop. The message is already off
@@ -83,13 +83,6 @@ fn brpop_err(e: BrpopError) -> BrokerError {
             ))
         }
     }
-}
-
-fn now_secs() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
 }
 
 fn task_id(payload: &Value) -> &str {

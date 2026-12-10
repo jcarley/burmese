@@ -197,7 +197,8 @@ async fn unwatch(conn: &mut impl ConnectionLike) -> Result<(), RedisError> {
     redis::cmd("UNWATCH").query_async(conn).await
 }
 
-fn now_secs() -> f64 {
+/// Epoch seconds, as kombu scores `unacked_index`.
+pub(crate) fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
