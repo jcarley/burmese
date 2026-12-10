@@ -425,6 +425,32 @@ async fn state_store_matches_memory_store() {
                 full("retry_reordered", Retried, 4),
             ],
         ),
+        (
+            // countdown=0: the next attempt succeeds before this one's Retried.
+            "late_retried",
+            vec![
+                full("late_retried", Received, 1),
+                full("late_retried", Started, 2),
+                TaskEvent {
+                    retries: Some(1),
+                    ..full("late_retried", Received, 3)
+                },
+                TaskEvent {
+                    retries: Some(1),
+                    ..full("late_retried", Started, 4)
+                },
+                TaskEvent {
+                    retries: Some(1),
+                    result_repr: Some("5".into()),
+                    ..full("late_retried", Succeeded, 5)
+                },
+                TaskEvent {
+                    exception: Some(exc("Retry", "r")),
+                    traceback: Some("t".into()),
+                    ..full("late_retried", Retried, 6)
+                },
+            ],
+        ),
     ];
     for (id, events) in &seqs {
         for e in events {
@@ -443,5 +469,9 @@ async fn state_store_matches_memory_store() {
         }
     }
     let r = redis_store.get("retry_reordered").await.unwrap().unwrap();
-    assert_eq!(r.retries, 1);
+    assert_eq!((r.state, r.retries), (TaskState::Received, 1));
+    let r = redis_store.get("late_retried").await.unwrap().unwrap();
+    assert_eq!((r.state, r.retries), (TaskState::Success, 1));
+    assert_eq!(r.result_repr.as_deref(), Some("5"));
+    assert_eq!(r.finished_at, Some(at(5)));
 }

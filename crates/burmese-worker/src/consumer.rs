@@ -1217,9 +1217,19 @@ mod tests {
             .await
             .unwrap();
         gate.add_permits(1);
-        h.wait_state("r", TaskState::Retry).await;
-        assert_eq!(h.record("r").await.unwrap().retries, 1);
-        h.stop().await;
+        // Its RETRY result is stored, then its Retried recorded: a late one,
+        // which only counts the retry and leaves the newer attempt's state.
+        for _ in 0..1000 {
+            if h.backend.stored("r").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.backend.stored("r").unwrap().status, TaskState::Retry);
+        let store = h.store.clone();
+        h.stop().await; // waits for the job's finish, which records Retried
+        let r = store.get("r").await.unwrap().unwrap();
+        assert_eq!((r.state, r.retries), (TaskState::Received, 1));
     }
 
     fn parsed(id: &str) -> TaskMessage {

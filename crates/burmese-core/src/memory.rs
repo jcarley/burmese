@@ -200,6 +200,13 @@ impl TaskStateStore for MemoryStateStore {
                 r.started_at = Some(e.at);
                 r.worker = e.worker.clone().or(r.worker.take());
             }
+            // A late Retried: a newer attempt (retries > n) was already
+            // received, maybe even finished (countdown=0). It only counts the
+            // retry; the record stays on the newer attempt.
+            TaskEventKind::Retried if e.retries.is_some_and(|n| r.retries > n) => {
+                let n = e.retries.unwrap_or_default();
+                r.retries = r.retries.max(n.saturating_add(1));
+            }
             TaskEventKind::Succeeded
             | TaskEventKind::Failed
             | TaskEventKind::Retried
@@ -359,7 +366,8 @@ mod tests {
     #[tokio::test]
     async fn state_store_retry_copy_received_before_retried() {
         // The republished retry (retries=1) is received before the failing
-        // attempt's (retries=0) Retried is recorded: still counts once.
+        // attempt's (retries=0) Retried is recorded: still counts once, and
+        // the record stays on the newer attempt.
         let s = MemoryStateStore::new();
         s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
         s.record(&ev("a", TaskEventKind::Started)).await.unwrap();
@@ -370,6 +378,43 @@ mod tests {
         s.record(&copy).await.unwrap();
         s.record(&ev("a", TaskEventKind::Retried)).await.unwrap();
         let r = s.get("a").await.unwrap().unwrap();
-        assert_eq!((r.state, r.retries), (TaskState::Retry, 1));
+        assert_eq!((r.state, r.retries), (TaskState::Received, 1));
+    }
+
+    #[tokio::test]
+    async fn late_retried_never_overwrites_a_newer_attempt() {
+        // countdown=0: the next attempt (retries=1) succeeds before the first
+        // attempt's Retried is recorded. The dashboard must show SUCCESS.
+        let s = MemoryStateStore::new();
+        s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
+        s.record(&ev("a", TaskEventKind::Started)).await.unwrap();
+        let next = |kind| TaskEvent {
+            retries: Some(1),
+            ..ev("a", kind)
+        };
+        s.record(&next(TaskEventKind::Received)).await.unwrap();
+        s.record(&next(TaskEventKind::Started)).await.unwrap();
+        let ok = TaskEvent {
+            result_repr: Some("5".into()),
+            ..next(TaskEventKind::Succeeded)
+        };
+        s.record(&ok).await.unwrap();
+        let before = s.get("a").await.unwrap().unwrap();
+        let late = TaskEvent {
+            exception: Some(crate::result::ExceptionInfo {
+                exc_type: "Retry".into(),
+                exc_message: vec![],
+                exc_module: "celery.exceptions".into(),
+            }),
+            traceback: Some("tb".into()),
+            ..ev("a", TaskEventKind::Retried)
+        };
+        s.record(&late).await.unwrap();
+        let r = s.get("a").await.unwrap().unwrap();
+        assert_eq!(r.state, TaskState::Success);
+        assert_eq!(r.retries, 1);
+        assert_eq!(r.result_repr.as_deref(), Some("5"));
+        assert_eq!(r.exception, None);
+        assert_eq!(r.finished_at, before.finished_at);
     }
 }

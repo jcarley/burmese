@@ -47,6 +47,12 @@ if kind == 'received' then
 elseif kind == 'started' then
   redis.call('HSET', h, 'state', 'STARTED', 'started_at', ev.at)
   keep_or_set('worker', ev.worker)
+elseif kind == 'retried' and has(ev.retries)
+    and (tonumber(redis.call('HGET', h, 'retries')) or 0) > ev.retries then
+  -- A late Retried: a newer attempt was already received (maybe finished).
+  -- It only counts the retry; the record stays on the newer attempt.
+  local cur = tonumber(redis.call('HGET', h, 'retries')) or 0
+  if ev.retries + 1 > cur then redis.call('HSET', h, 'retries', ev.retries + 1) end
 else
   local states = {succeeded='SUCCESS', failed='FAILURE', retried='RETRY', revoked='REVOKED'}
   redis.call('HSET', h, 'state', states[kind], 'finished_at', ev.at)
@@ -118,6 +124,15 @@ fn parse_exception(raw: &str) -> Result<ExceptionInfo, StoreError> {
     })
 }
 
+/// Index entries last updated before this are trimmed (their records expired).
+/// Saturating: a huge `record_expires` must not overflow.
+fn cutoff_ms(now_ms: i64, ttl_secs: u64) -> i64 {
+    let ttl_ms = i64::try_from(ttl_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    now_ms.saturating_sub(ttl_ms)
+}
+
 impl RedisStateStore {
     pub async fn connect(cfg: RedisConfig) -> Result<Self, StoreError> {
         let (_, conn) = crate::client::connect_manager(&cfg)
@@ -149,7 +164,7 @@ impl TaskStateStore for RedisStateStore {
         });
         let ttl_secs = self.cfg.record_expires.as_secs().max(1);
         let now_ms = Utc::now().timestamp_millis();
-        let cutoff_ms = now_ms.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX) * 1000);
+        let cutoff_ms = cutoff_ms(now_ms, ttl_secs);
 
         let mut conn = self.conn.clone();
         let _: i64 = self
@@ -210,5 +225,17 @@ impl TaskStateStore for RedisStateStore {
             exception: f.get("exception").map(|s| parse_exception(s)).transpose()?,
             traceback: text("traceback"),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutoff_saturates() {
+        assert_eq!(cutoff_ms(10_000, 3), 7_000);
+        assert_eq!(cutoff_ms(10_000, u64::MAX), i64::MIN + 10_001);
+        assert_eq!(cutoff_ms(10_000, i64::MAX as u64 / 10), i64::MIN + 10_001);
     }
 }
