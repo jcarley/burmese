@@ -836,7 +836,9 @@ impl Inner {
             conn.drain();
         }
         st.phases[wid] = Phase::Running { pid, conn: id };
-        st.failures[wid] = 0;
+        // `failures` is reset by its first completed job, not here: a worker
+        // that dies right after hello (an import side effect that crashes
+        // after fork) must not be re-forked in a tight loop.
         st.conns.insert(id, conn);
         drop(st);
         tracing::info!("worker {wid} ready (pid {pid})");
@@ -893,6 +895,10 @@ impl Inner {
             }
             tx
         });
+        if conn.completed == 1 {
+            let wid = conn.worker_id;
+            st.failures[wid] = 0;
+        }
         drop(st);
         self.notify();
         match (outcome, sender) {
@@ -906,7 +912,7 @@ impl Inner {
 
     /// A worker's socket closed: it exited. Fails its in-flight jobs and replaces it.
     async fn on_worker_eof(self: &Arc<Self>, conn_id: u64) {
-        let (wid, pid, jobs) = {
+        let (wid, pid, jobs, completed) = {
             let mut st = self.lock();
             let Some(conn) = st.conns.remove(&conn_id) else {
                 return;
@@ -920,7 +926,7 @@ impl Inner {
             {
                 st.phases[wid] = Phase::Exiting { pid: conn.pid };
             }
-            (wid, conn.pid, conn.in_flight)
+            (wid, conn.pid, conn.in_flight, conn.completed)
         };
         self.notify(); // slots reserved on it move elsewhere
         let status = tokio::time::timeout(
@@ -947,11 +953,30 @@ impl Inner {
         st.exits.remove(&pid);
         if st.phases[wid] == (Phase::Exiting { pid }) {
             st.phases[wid] = Phase::Gone;
-            self.launch(&mut st, wid);
+            match relaunch_delay(completed, &mut st.failures[wid]) {
+                None => self.launch(&mut st, wid),
+                Some(delay) => {
+                    tracing::warn!(
+                        "worker {wid} (pid {pid}) exited without completing a task; \
+                         relaunching in {delay:?}"
+                    );
+                    self.launch_later(wid, delay);
+                }
+            }
         }
         drop(st);
         self.notify();
     }
+}
+
+/// When to replace a worker whose socket closed after `completed` jobs: at once
+/// if it did any work, else after a growing backoff (it may crash every time).
+fn relaunch_delay(completed: u64, failures: &mut u32) -> Option<Duration> {
+    if completed > 0 {
+        return None;
+    }
+    *failures += 1;
+    Some(backoff(*failures))
 }
 
 /// Turns a derived memory limit off if it isn't above `rss` (a baseline).
@@ -1387,6 +1412,19 @@ mod tests {
                 exc_module: "billiard.exceptions".into(),
             })
         );
+    }
+
+    #[test]
+    fn relaunch_backs_off_until_a_job_completes() {
+        let mut failures = 0;
+        // Crashing again and again before completing anything: growing delays.
+        assert_eq!(relaunch_delay(0, &mut failures), Some(backoff(1)));
+        assert_eq!(relaunch_delay(0, &mut failures), Some(backoff(2)));
+        assert_eq!(relaunch_delay(0, &mut failures), Some(backoff(3)));
+        assert!(backoff(3) > backoff(1));
+        // A worker that did work (drained, recycled, crashed mid-task): at once.
+        assert_eq!(relaunch_delay(5, &mut failures), None);
+        assert_eq!(failures, 3, "only a completed job resets the count");
     }
 
     #[test]
