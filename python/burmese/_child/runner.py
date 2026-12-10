@@ -18,7 +18,7 @@ from billiard.einfo import ExceptionInfo
 from celery import states
 from celery._state import _task_stack
 from celery.app.trace import task_has_custom
-from celery.exceptions import NotRegistered, Retry
+from celery.exceptions import NotRegistered, Reject, Retry
 from kombu.exceptions import EncodeError
 
 from burmese import _native
@@ -52,13 +52,18 @@ def _execute(app: Any, job: dict) -> dict:
         "is_eager": False,
         "called_directly": False,
     }
-    _task_stack.push(task)
-    task.push_request(**context)
+    task_pushed = request_pushed = False
     try:
+        _task_stack.push(task)
+        task_pushed = True
+        task.push_request(**context)
+        request_pushed = True
         return _trace(task, task_id, args, kwargs)
     finally:
-        task.pop_request()
-        _task_stack.pop()
+        if request_pushed:
+            task.pop_request()
+        if task_pushed:
+            _task_stack.pop()
 
 
 def _trace(task: Any, task_id: str, args: list, kwargs: dict) -> dict:
@@ -101,9 +106,14 @@ def _trace(task: Any, task_id: str, args: list, kwargs: dict) -> dict:
 
 
 def _hook(task: Any, name: str, *args: Any) -> None:
-    """Call a Task hook; a hook that raises is logged and changes nothing."""
+    """Call a Task hook; a hook that raises is logged and changes nothing.
+
+    ``Reject`` and ``MemoryError`` propagate, as in Celery's tracer.
+    """
     try:
         getattr(task, name)(*args)
+    except (Reject, MemoryError):
+        raise
     except Exception:
         logger.exception("Task %s[%s] %s handler raised", task.name, task.request.id, name)
 

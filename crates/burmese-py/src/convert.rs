@@ -38,11 +38,15 @@ pyo3::create_exception!(
 const TYPE_KEY: &str = "__type__";
 const VALUE_KEY: &str = "__value__";
 
-/// Maximum nesting of JSON arrays/objects that `dumps` produces. It equals
-/// what `serde_json` (so `loads` and the Rust side) parses back, so anything
-/// `dumps` accepts is readable. It also stops recursion on a self-referencing
-/// container (Python's `json` raises on those too).
-pub const MAX_DEPTH: usize = 127;
+/// Maximum nesting of JSON arrays/objects that `dumps` produces.
+///
+/// `serde_json` (so `loads` and the Rust side) parses at most 127 levels. A
+/// value is usually embedded before it is parsed again: a task result inside
+/// the result meta object (+1), an argument inside the `[args, kwargs, embed]`
+/// body (+2). Capping at 127 - 2 keeps every embedded value readable. The cap
+/// also stops recursion on a self-referencing container (Python's `json`
+/// raises on those too).
+pub const MAX_DEPTH: usize = 125;
 
 /// The depth of a container nested one level below `depth`.
 fn nest(depth: usize) -> PyResult<usize> {

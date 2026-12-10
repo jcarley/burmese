@@ -102,3 +102,17 @@ class HookedTask(Task):
 @shared_task(base=HookedTask)
 def hooked(x):
     return x
+
+
+class CustomCallTask(Task):
+    """A base class overriding __call__ and calling super (transaction/Sentry style)."""
+
+    def __call__(self, *args, **kwargs):
+        return super().__call__(*args, **kwargs)
+
+
+@shared_task(base=CustomCallTask, bind=True, max_retries=3)
+def custom_call(self, retry):
+    if retry:
+        raise self.retry(countdown=60)
+    return [self.request.id, self.request.retries]

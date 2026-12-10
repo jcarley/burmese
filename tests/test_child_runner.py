@@ -51,6 +51,18 @@ def job(name, args, retries=0, kwargs=None, task_id=None):
     }
 
 
+@pytest.fixture(autouse=True)
+def worker_process_state():
+    # load_app sets the process-global task_join_will_block, as a worker
+    # process would. Keep it on for these tests (app() is cached, so load_app
+    # runs once) and off for the rest of the session, whose tests call .get().
+    from celery._state import _set_task_join_will_block
+
+    _set_task_join_will_block(True)
+    yield
+    _set_task_join_will_block(False)
+
+
 @functools.cache
 def app():
     from burmese._app import load_app
@@ -65,8 +77,15 @@ def run(name, args, retries=0, **kw):
 
 
 def test_load_app(django_app):
-    assert app() is django_app
-    assert "sampleapp.tasks.add" in app().tasks
+    from celery._state import _set_task_join_will_block, task_join_will_block
+    from celery.app.task import Task
+
+    from burmese._app import load_app
+
+    _set_task_join_will_block(False)
+    assert load_app("proj.celery:app") is django_app
+    assert "sampleapp.tasks.add" in django_app.tasks
+    assert task_join_will_block() and Task._stackprotected
 
 
 def test_success(django_app):
@@ -96,6 +115,9 @@ def test_retry_publishes_and_reports(django_app, redis_client):
     assert headers["id"] == tid and headers["retries"] == 1
     assert headers["task"] == "sampleapp.tasks.retry_then_succeed"
     assert headers["root_id"] == tid and headers["eta"] is not None
+    # Like a Celery worker process (task_join_will_block), publishing from inside
+    # a task must not subscribe to the result channel.
+    assert redis_client.pubsub_numsub(f"celery-task-meta-{tid}")[0][1] == 0
     assert o["exception"]["exc_module"] == "celery.exceptions"
     assert o["exception"]["exc_type"] == "Retry"
     assert "Retry in 1s" in o["traceback"]
@@ -109,6 +131,21 @@ def test_retry_reports_wrapped_exc(django_app, redis_client):
         "exc_message": ["nope"],
         "exc_module": "builtins",
     }
+
+
+def test_custom_call_keeps_request_context(django_app, redis_client):
+    # A base class whose __call__ calls super() must still see the job's request
+    # (Celery's worker installs stack protection for this).
+    tid = str(uuid.uuid4())
+    o = run("sampleapp.tasks.custom_call", [False], retries=2, task_id=tid)
+    assert o["state"] == "SUCCESS" and o["result"] == [tid, 2]
+
+    tid = str(uuid.uuid4())
+    o = run("sampleapp.tasks.custom_call", [True], task_id=tid)
+    assert o["state"] == "RETRY"
+    assert redis_client.llen("celery") == 1
+    headers = json.loads(redis_client.lindex("celery", 0))["headers"]
+    assert headers["id"] == tid and headers["retries"] == 1
 
 
 def _hooks(redis_client, task_id):
@@ -158,6 +195,23 @@ def test_hook_errors_are_logged_not_fatal(django_app, redis_client, caplog):
     assert o["state"] == "SUCCESS" and o["result"] == 3 and o["exception"] is None
     assert _hooks(redis_client, tid) == ["before_start", "on_success", "after_return"]
     assert "on_success broke" in caplog.text and "after_return broke" in caplog.text
+
+
+def test_memory_error_in_hook_propagates(django_app):
+    from burmese._child.runner import execute
+    from celery._state import _task_stack
+
+    def on_success(*args):
+        raise MemoryError
+
+    task = app().tasks["sampleapp.tasks.add"]
+    task.on_success = on_success  # instance attribute, removed below
+    try:
+        with pytest.raises(MemoryError):
+            execute(app(), job("sampleapp.tasks.add", [1, 2]))
+    finally:
+        del task.on_success
+    assert task.request.id is None and _task_stack.top is None
 
 
 def test_retry_hooks(django_app, redis_client):
@@ -244,11 +298,13 @@ def nested(n, leaf=0):
 
 
 def test_dumps_depth_matches_loads():
-    # Whatever dumps accepts, loads (and the Rust side) can parse back.
-    assert _native.loads(_native.dumps(nested(127))) == nested(127)
-    assert _native.loads(_native.dumps(nested(125, UUID(int=1)))) == nested(125, UUID(int=1))
-    assert _native.loads(_native.dumps(nested(126, Decimal(1)))) == nested(126, Decimal(1))
-    for too_deep in (nested(128), nested(126, UUID(int=1)), nested(127, Decimal(1))):
+    # Whatever dumps accepts, loads (and the Rust side) can parse back, even
+    # embedded two levels deeper (an argument inside the [args, kwargs, embed] body).
+    for ok in (nested(125), nested(123, UUID(int=1)), nested(124, Decimal(1))):
+        assert _native.loads(_native.dumps(ok)) == ok
+        body = b"[[" + _native.dumps(ok) + b"], {}, {}]"
+        assert _native.loads(body) == [[ok], {}, {}]
+    for too_deep in (nested(126), nested(124, UUID(int=1)), nested(125, Decimal(1))):
         with pytest.raises(_native.EncodeError):
             _native.dumps(too_deep)
     circular = []
