@@ -4,7 +4,8 @@
 //! one message, so no message is taken from the broker while nothing could run
 //! it (the slot is the prefetch). Per delivery:
 //!
-//! 1. record `Received`;
+//! 1. record `Received` (for a task run at once, in its job, off the receive
+//!    loop: one Redis round trip fewer between receives);
 //! 2. unregistered task: ack, store `NotRegistered` failure (Celery's
 //!    `on_unknown_task`);
 //! 3. expired: ack, store `REVOKED`;
@@ -76,7 +77,8 @@ struct Held {
 enum Accepted {
     /// Handled (acked and stored); nothing to run.
     Done,
-    Run(Delivery),
+    /// With its `Received` event, recorded by the job.
+    Run(Delivery, Box<TaskEvent>),
     Hold {
         due: Instant,
         held: Held,
@@ -199,7 +201,7 @@ impl Inner {
                     self.revoke(&delivery).await;
                     idle_slot = Some(slot);
                 } else {
-                    self.dispatch(slot, delivery, &mut jobs).await;
+                    self.dispatch(slot, delivery, None, &mut jobs).await;
                 }
                 continue;
             }
@@ -219,7 +221,9 @@ impl Inner {
                 }
                 Ok(Some(d)) => match self.accept(d).await {
                     Accepted::Done => idle_slot = Some(slot),
-                    Accepted::Run(d) => self.dispatch(slot, d, &mut jobs).await,
+                    Accepted::Run(d, received) => {
+                        self.dispatch(slot, d, Some(received), &mut jobs).await
+                    }
                     Accepted::Hold { due, held: h } => {
                         seq += 1;
                         held.insert((due, seq), h);
@@ -272,7 +276,7 @@ impl Inner {
     /// Steps 1–4: record, then reject unregistered/expired or hold an ETA.
     async fn accept(&self, d: Delivery) -> Accepted {
         let msg = &d.message;
-        self.record(TaskEvent {
+        let received = TaskEvent {
             name: Some(msg.task.clone()),
             queue: Some(d.queue.clone()),
             args_repr: Some(msg.argsrepr.clone().unwrap_or_else(|| args_repr(&msg.args))),
@@ -283,10 +287,10 @@ impl Inner {
             ),
             retries: Some(msg.retries),
             ..event(msg, TaskEventKind::Received)
-        })
-        .await;
+        };
 
         if !self.executor.registered().contains(&msg.task) {
+            self.record(received).await;
             tracing::error!("Received unregistered task of type '{}'", msg.task);
             self.ack(&d.tag).await;
             let exc = ExceptionInfo {
@@ -306,11 +310,13 @@ impl Inner {
 
         let now_wall = Utc::now();
         if msg.expires.is_some_and(|e| e <= now_wall) {
+            self.record(received).await;
             self.revoke(&d).await;
             return Accepted::Done;
         }
         match msg.eta.filter(|eta| *eta > now_wall) {
             Some(eta) => {
+                self.record(received).await;
                 // Timers run on the tokio clock; convert once, here.
                 let now = Instant::now();
                 let due = to_instant(eta, now_wall, now);
@@ -324,12 +330,20 @@ impl Inner {
                     },
                 }
             }
-            None => Accepted::Run(d),
+            None => Accepted::Run(d, Box::new(received)),
         }
     }
 
     /// Steps 5–7: ack, record `Started`, run on `slot`, store and record the outcome.
-    async fn dispatch(self: &Arc<Self>, slot: Box<dyn Slot>, d: Delivery, jobs: &mut JoinSet<()>) {
+    /// `received`: the `Received` event still to record (not for an ETA-held
+    /// message, recorded when it was held).
+    async fn dispatch(
+        self: &Arc<Self>,
+        slot: Box<dyn Slot>,
+        d: Delivery,
+        received: Option<Box<TaskEvent>>,
+        jobs: &mut JoinSet<()>,
+    ) {
         let msg = &d.message;
         if msg.embed.has_workflow() {
             tracing::warn!(
@@ -343,6 +357,9 @@ impl Inner {
         let this = self.clone();
         jobs.spawn(async move {
             let msg = d.message;
+            if let Some(received) = received {
+                this.record(*received).await;
+            }
             this.record(TaskEvent {
                 worker: Some(this.hostname.clone()),
                 ..event(&msg, TaskEventKind::Started)
@@ -816,6 +833,8 @@ mod tests {
         );
         let r = h.record("a").await.unwrap();
         assert!(r.started_at.is_some() && r.received_at.is_some());
+        // Recorded in the job now, but still received first.
+        assert!(r.received_at <= r.started_at);
         assert_eq!(r.worker.as_deref(), Some("burmese@test"));
         assert_eq!(r.name.as_deref(), Some("t.add"));
         assert_eq!(r.queue.as_deref(), Some("celery"));
