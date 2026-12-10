@@ -192,11 +192,44 @@ def test_config_error_is_clean(django_app):
     assert "Traceback" not in r.stderr, r.stderr
 
 
+UNREACHABLE = {"BURMESE_TEST_REDIS_URL": "redis://127.0.0.1:1/0"}
+
+
 def test_unreachable_broker_is_clean(django_app):
-    r = _run_cli({"BURMESE_TEST_REDIS_URL": "redis://127.0.0.1:1/0"})
+    # broker_connection_retry_on_startup=False: fail at once, as Celery does.
+    r = _run_cli({**UNREACHABLE, "BURMESE_TEST_RETRY_ON_STARTUP": "0"})
     assert r.returncode != 0
     assert "error: could not connect to the broker" in r.stderr, r.stderr
+    assert "Trying again" not in r.stderr, r.stderr
     assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_unreachable_broker_gives_up_after_max_retries(django_app):
+    r = _run_cli({**UNREACHABLE, "BURMESE_TEST_CONNECTION_MAX_RETRIES": "2"})
+    assert r.returncode != 0
+    assert r.stderr.count("Trying again") == 2, r.stderr
+    assert "error: could not connect to the broker" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_unreachable_broker_retries_until_stopped(django_app, tmp_path):
+    log_path = tmp_path / "retry.log"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "burmese", "-A", "proj", "worker"],
+        cwd=APP_DIR,
+        env={**os.environ, **UNREACHABLE},
+        stdout=open(log_path, "wb"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        wait_for(lambda: "Trying again" in log_path.read_text(errors="replace"), timeout=30)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        stop_worker(proc)
+    log = log_path.read_text(errors="replace")
+    assert "Traceback" not in log, log
 
 
 def test_check_redis_never_echoes_credentials():

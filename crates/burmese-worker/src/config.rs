@@ -44,6 +44,10 @@ pub struct WorkerConfig {
     pub max_memory_per_child_kib: Option<u64>,
     /// Celery `worker_max_tasks_per_child`.
     pub max_tasks_per_child: Option<u64>,
+    /// Celery `broker_connection_retry_on_startup`: retry the first connection.
+    pub connection_retry_on_startup: bool,
+    /// Celery `broker_connection_max_retries`; `None` retries forever.
+    pub connection_max_retries: Option<u32>,
 }
 
 impl WorkerConfig {
@@ -65,6 +69,8 @@ impl WorkerConfig {
             shutdown_timeout: None,
             max_memory_per_child_kib: None,
             max_tasks_per_child: None,
+            connection_retry_on_startup: true,
+            connection_max_retries: Some(100),
         }
     }
 }

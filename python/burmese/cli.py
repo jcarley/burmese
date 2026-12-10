@@ -204,6 +204,13 @@ def worker_config(
         "result_expires": _seconds(conf.result_expires),
         "max_memory_per_child": conf.worker_max_memory_per_child,
         "max_tasks_per_child": conf.worker_max_tasks_per_child,
+        # Celery 5.3+: unset falls back to broker_connection_retry.
+        "connection_retry_on_startup": bool(
+            conf.broker_connection_retry
+            if conf.broker_connection_retry_on_startup is None
+            else conf.broker_connection_retry_on_startup
+        ),
+        "connection_max_retries": conf.broker_connection_max_retries,
         "log_level": args.loglevel,
     }
 

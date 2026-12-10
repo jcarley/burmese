@@ -108,6 +108,14 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     }
     cfg.max_memory_per_child_kib = opt::<u64>(config, "max_memory_per_child")?.filter(|&k| k > 0);
     cfg.max_tasks_per_child = opt::<u64>(config, "max_tasks_per_child")?.filter(|&n| n > 0);
+    if let Some(retry) = opt::<bool>(config, "connection_retry_on_startup")? {
+        cfg.connection_retry_on_startup = retry;
+    }
+    if config.contains("connection_max_retries")? {
+        // Celery: 0 or None retries forever.
+        cfg.connection_max_retries =
+            opt::<u32>(config, "connection_max_retries")?.filter(|&n| n > 0);
+    }
     if let Some(t) = opt::<f64>(config, "shutdown_timeout")? {
         cfg.shutdown_timeout = secs(Some(t));
     }

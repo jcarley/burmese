@@ -145,6 +145,21 @@ impl RedisBroker {
         })
     }
 
+    /// One connection attempt and a `PING`, without the connection manager's
+    /// own retries (about 10 s of backoff): for a caller that retries itself.
+    pub async fn probe(cfg: &RedisConfig) -> Result<(), BrokerError> {
+        let client = client::open(&cfg.url).map_err(redis_err)?;
+        let mut conn = client
+            .get_multiplexed_async_connection_with_config(&client::connection_config(cfg))
+            .await
+            .map_err(redis_err)?;
+        let _: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(())
+    }
+
     /// Test hook: override the BRPOP deadline margin (production default 10s).
     #[doc(hidden)]
     pub fn with_brpop_deadline_margin(mut self, margin: Duration) -> Self {

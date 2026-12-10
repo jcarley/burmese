@@ -83,10 +83,48 @@ struct Started {
     pool: Arc<ProcessPool>,
 }
 
+/// kombu's `ensure_connection` intervals: 2 s, then 2 s more per attempt, up to 30 s.
+pub fn retry_interval(attempt: u32) -> Duration {
+    Duration::from_secs(u64::from(attempt.max(1)).saturating_mul(2).min(30))
+}
+
+/// Connects the broker, retrying (Celery's `broker_connection_retry_on_startup`
+/// and `broker_connection_max_retries`). Cancelled with the future, so a
+/// signal still stops a worker that is waiting for Redis.
+async fn connect_broker(cfg: &WorkerConfig) -> Result<RedisBroker, WorkerError> {
+    let mut attempt = 0u32;
+    loop {
+        // Probe first: a single attempt, so each retry here is one attempt.
+        let connected = match RedisBroker::probe(&cfg.redis).await {
+            Ok(()) => RedisBroker::connect(cfg.redis.clone()).await,
+            Err(e) => Err(e),
+        };
+        let e = match connected {
+            Ok(b) => return Ok(b),
+            Err(e) => e,
+        };
+        let give_up = !cfg.connection_retry_on_startup
+            || cfg.connection_max_retries.is_some_and(|max| attempt >= max);
+        if give_up {
+            return Err(WorkerError::Other(format!(
+                "could not connect to the broker: {e}"
+            )));
+        }
+        attempt += 1;
+        let delay = retry_interval(attempt);
+        let of = cfg
+            .connection_max_retries
+            .map_or_else(String::new, |max| format!(" ({attempt}/{max})"));
+        tracing::error!(
+            "cannot connect to the broker: {e}. Trying again in {:.2} seconds...{of}",
+            delay.as_secs_f64()
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
 async fn start(cfg: &WorkerConfig) -> Result<Started, WorkerError> {
-    let broker = RedisBroker::connect(cfg.redis.clone())
-        .await
-        .map_err(|e| WorkerError::Other(format!("could not connect to the broker: {e}")))?;
+    let broker = connect_broker(cfg).await?;
     let backend: Arc<dyn ResultBackend> = match &cfg.result_backend_url {
         Some(url) => {
             let backend_cfg = RedisConfig {
@@ -278,6 +316,14 @@ mod tests {
         let text = banner(&cfg, Some(204_800), 1).join("\n");
         assert!(text.contains("204800 KiB per process"), "{text}");
         assert!(text.contains("start method: spawn"), "{text}");
+    }
+
+    #[test]
+    fn retry_interval_like_kombu() {
+        let secs: Vec<u64> = [1, 2, 3, 15, 16, 1000]
+            .map(|n| retry_interval(n).as_secs())
+            .into();
+        assert_eq!(secs, [2, 4, 6, 30, 30, 30]);
     }
 
     #[test]
