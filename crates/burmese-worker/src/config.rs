@@ -75,7 +75,7 @@ impl WorkerConfig {
             shutdown_timeout: None,
             max_memory_per_child_kib: None,
             max_tasks_per_child: None,
-            log_level: "info".into(),
+            log_level: "warning".into(),
             launch_timeout: None,
             connection_retry_on_startup: true,
             connection_max_retries: Some(100),

@@ -24,6 +24,8 @@ The final review of iterations 0–1 left these four items open. They didn't blo
 
 ## 3. `-l` defaults to `info` where Celery defaults to `WARNING`
 
+**Done (2026-12-10):** `-l` defaults to `warning`; the `burmese::child` target (forwarded child output) is always on, like the banner. `tests/workers.py` still passes `-l info` unless given `loglevel=None`.
+
 - **Where:** `python/burmese/cli.py` (argparse default for `-l/--loglevel`).
 - **Problem:** Task logging now works, so a Burmese worker started without `-l` shows info-level task logs that `celery worker` would hide. Related: the supervisor forwards child output at WARN level (target `burmese::child`), so `-l error` drops child stderr, tracebacks included.
 - **Fix:**

@@ -174,6 +174,20 @@ def test_banner_and_ready_shown_at_warning_level(burmese):
     assert registered == len(user_tasks)
 
 
+def test_default_loglevel_is_warning_like_celery(burmese):
+    proc = burmese(loglevel=None)  # the helper waits for " ready."
+    assert _tasks().log_info.delay("hidden-by-default").get(timeout=15) == "hidden-by-default"
+    log = _log(proc)
+    assert "2 × 1" in log  # the banner
+    assert "hidden-by-default" not in log, log
+
+
+def test_child_stderr_shown_at_error_level(burmese):
+    proc = burmese(extra_args=["-l", "error"])
+    assert _tasks().noisy.delay().get(timeout=30) == "quiet"
+    wait_for(lambda: "noisy stderr line 9999" in _log(proc), timeout=10)
+
+
 def _run_cli(extra_env, args=()):
     env = {**os.environ, **extra_env}
     return subprocess.run(

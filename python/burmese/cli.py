@@ -63,7 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
         "-n", "--hostname", help="node name, e.g. worker1@%%h (default: burmese@<host>)"
     )
     worker.add_argument(
-        "-l", "--loglevel", default="info", help="DEBUG, INFO, WARNING, ERROR (default: INFO)"
+        "-l",
+        "--loglevel",
+        default="warning",
+        help="DEBUG, INFO, WARNING, ERROR (default: WARNING, as Celery)",
     )
     return parser
 

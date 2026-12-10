@@ -44,6 +44,8 @@ const EXIT_STATUS_WAIT: Duration = Duration::from_secs(1);
 const TAIL_LINES: usize = 40;
 /// Longest piece of child output forwarded as one log line.
 const MAX_LINE: usize = 64 * 1024;
+/// Log target of forwarded child stdout/stderr (kept on at every `-l`).
+pub const CHILD_TARGET: &str = "burmese::child";
 /// Appended to a piece of a line longer than [`MAX_LINE`]; the rest follows.
 const SPLIT_MARKER: &str = " [line continues]";
 
@@ -1119,7 +1121,7 @@ async fn forward_lines(
         if split {
             text.push_str(SPLIT_MARKER);
         }
-        tracing::warn!(target: "burmese::child", "{label} {stream}: {text}");
+        tracing::warn!(target: CHILD_TARGET, "{label} {stream}: {text}");
         if let Some(tail) = &tail {
             tail.push(text);
         }

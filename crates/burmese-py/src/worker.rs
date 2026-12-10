@@ -125,13 +125,20 @@ fn worker_config(config: &Bound<'_, PyDict>) -> PyResult<WorkerConfig> {
     Ok(cfg)
 }
 
-/// `level` (or `RUST_LOG`), with the banner and readiness lines always on.
+/// `level` (or `RUST_LOG`), with the banner and readiness lines always on, and
+/// forwarded child output too: at `-l error` a task's stderr (tracebacks
+/// included) must still show. Children filter their own logging by `level`.
 fn filter_for(level: &str, env: Option<EnvFilter>) -> EnvFilter {
-    let banner = format!("{}=info", burmese_worker::run::BANNER_TARGET)
-        .parse()
-        .expect("valid directive");
+    let always_on = |d: String| d.parse().expect("valid directive");
     env.unwrap_or_else(|| EnvFilter::new(level))
-        .add_directive(banner)
+        .add_directive(always_on(format!(
+            "{}=info",
+            burmese_worker::run::BANNER_TARGET
+        )))
+        .add_directive(always_on(format!(
+            "{}=warn",
+            burmese_worker::pool::CHILD_TARGET
+        )))
 }
 
 /// Logs to stderr at `level` (a Celery level name); `RUST_LOG` overrides it.
@@ -152,7 +159,7 @@ fn init_logging(level: &str) {
 #[pyfunction]
 pub fn run_worker(py: Python<'_>, config: &Bound<'_, PyDict>) -> PyResult<()> {
     let cfg = worker_config(config)?;
-    let level = opt::<String>(config, "log_level")?.unwrap_or_else(|| "info".into());
+    let level = opt::<String>(config, "log_level")?.unwrap_or_else(|| "warning".into());
     let mut cfg = cfg;
     cfg.log_level = level.clone();
     let level = tracing_level(&level);
@@ -180,6 +187,8 @@ mod tests {
     fn banner_always_enabled() {
         let f = filter_for("warn", None).to_string();
         assert!(f.contains("burmese::banner=info"), "{f}");
+        let f = filter_for("error", None).to_string();
+        assert!(f.contains("burmese::child=warn"), "{f}");
         assert!(f.contains("warn"), "{f}");
     }
 

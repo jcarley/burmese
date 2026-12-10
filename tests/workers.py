@@ -47,12 +47,17 @@ def start_celery_worker(concurrency=2, log_path=None):
 
 
 def start_burmese_worker(
-    concurrency=2, extra_args=(), log_path=None, ready_timeout=30, extra_env=None
+    concurrency=2,
+    extra_args=(),
+    log_path=None,
+    ready_timeout=30,
+    extra_env=None,
+    loglevel="info",
 ):
     """Run `burmese -A proj worker [-c N] ...` and wait until it logs ``ready.``.
 
     ``concurrency=None`` leaves out ``-c`` (so ``--processes``/``--threads``
-    aren't capped). ``extra_env`` is added to the worker's environment only.
+    aren't capped), ``loglevel=None`` leaves out ``-l``. ``extra_env`` is added to the worker's environment only.
     Without ``log_path`` a temporary log is used and removed by
     :func:`stop_worker`. The worker runs in its own session, so its pool children
     share its process group (``os.killpg(proc.pid, ...)`` reaches them all).
@@ -62,7 +67,9 @@ def start_burmese_worker(
         fd, log_path = tempfile.mkstemp(prefix="burmese-worker-", suffix=".log")
         os.close(fd)
     log_path = Path(log_path)
-    cmd = [sys.executable, "-m", "burmese", "-A", "proj", "worker", "-l", "info"]
+    cmd = [sys.executable, "-m", "burmese", "-A", "proj", "worker"]
+    if loglevel is not None:
+        cmd += ["-l", loglevel]
     if concurrency is not None:
         cmd += ["-c", str(concurrency)]
     cmd += list(extra_args)
