@@ -10,6 +10,9 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3.workspace = true
+# preserve_order: dict key order must survive a round trip, as in Python.
+serde_json = { workspace = true, features = ["preserve_order"] }
+base64.workspace = true
 
 [features]
 # Enabled by maturin (see pyproject.toml). Left off for plain `cargo build/test`,
