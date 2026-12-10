@@ -2,7 +2,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures test-matrix test-linux-memory
+.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures test-matrix test-linux test-linux-image test-linux-memory
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -72,9 +72,15 @@ test-matrix: ## Run `make test` on Celery 5.3.6 (throwaway venv) and latest 5.7 
 LINUX_IMAGE := burmese-linux-test
 REDIS_CONTAINER = $(shell $(COMPOSE) ps -q redis)
 
-test-linux-memory: ## Build a Linux image and run the PSS memory test vs Celery (2 CPUs, 2 GiB); needs `make up`
+LINUX_RUN = docker run --rm --cpus 2 --memory 2g --network container:$(REDIS_CONTAINER) \
+	-e BURMESE_TEST_REDIS_URL=redis://localhost:6379/14 $(LINUX_IMAGE)
+
+test-linux-image:
 	@test -n "$(REDIS_CONTAINER)" || { echo "Redis is not running; run 'make up'"; exit 1; }
 	docker build -t $(LINUX_IMAGE) -f tests/linux/Dockerfile .
-	docker run --rm --cpus 2 --memory 2g --network container:$(REDIS_CONTAINER) \
-		-e BURMESE_TEST_REDIS_URL=redis://localhost:6379/14 \
-		$(LINUX_IMAGE) pytest tests/test_e2e_interop.py -k memory -s -rs
+
+test-linux: test-linux-image ## Run the full Rust + Python suites in a Linux container (2 CPUs, 2 GiB); needs `make up`
+	$(LINUX_RUN) sh -c 'cargo test --workspace && pytest tests -rs'
+
+test-linux-memory: test-linux-image ## Run the PSS memory test vs Celery in a Linux container (2 CPUs, 2 GiB); needs `make up`
+	$(LINUX_RUN) pytest tests/test_e2e_interop.py -k memory -s -rs
