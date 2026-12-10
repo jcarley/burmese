@@ -14,6 +14,7 @@ import signal
 import socket
 import sys
 import tempfile
+import weakref
 from datetime import timedelta
 from typing import Any, NoReturn
 
@@ -163,6 +164,71 @@ def _check_transport_options(options: dict[str, Any]) -> None:
         )
 
 
+# Celery task options Burmese doesn't honor yet (roadmap iteration 3). Read from
+# each task, so `task_*` config, `task_annotations` and `@app.task(...)` all count.
+UNSUPPORTED_TASK_OPTIONS = (
+    "acks_late",
+    "reject_on_worker_lost",
+    "time_limit",
+    "soft_time_limit",
+    "rate_limit",
+)
+# Celery signals Burmese never sends (roadmap: signals iteration).
+UNSUPPORTED_SIGNALS = (
+    "task_received",
+    "task_prerun",
+    "task_postrun",
+    "task_success",
+    "task_failure",
+    "task_retry",
+    "task_revoked",
+    "task_rejected",
+    "task_unknown",
+    "task_internal_error",
+    "celeryd_init",
+    "celeryd_after_setup",
+    "worker_init",
+    "worker_ready",
+    "worker_process_init",
+    "worker_process_shutdown",
+    "worker_shutting_down",
+    "worker_shutdown",
+)
+
+
+def _unsupported_settings(app: Any) -> list[str]:
+    """What the app relies on that Burmese ignores, one line each.
+
+    Silently ignoring these changes delivery: ``acks_late`` tasks aren't
+    redelivered when a worker dies, time limits never stop a stuck task.
+    """
+    from celery import signals
+
+    found = []
+    user_tasks = {n: t for n, t in app.tasks.items() if not n.startswith("celery.")}
+    for option in UNSUPPORTED_TASK_OPTIONS:
+        names = sorted(n for n, t in user_tasks.items() if getattr(t, option, None))
+        if names:
+            more = f", +{len(names) - 3} more" if len(names) > 3 else ""
+            found.append(f"{option} (tasks: {', '.join(names[:3])}{more})")
+    hooked = [s for s in UNSUPPORTED_SIGNALS if _app_receivers(getattr(signals, s))]
+    if hooked:
+        found.append(f"receivers of signals Burmese doesn't send: {', '.join(hooked)}")
+    return found
+
+
+def _app_receivers(signal: Any) -> list[Any]:
+    """``signal``'s live receivers, minus Celery's own (its Django fixup
+    connects ``worker_init``; Burmese does that work itself)."""
+    found = []
+    for _, receiver in signal.receivers:
+        if isinstance(receiver, weakref.ref):
+            receiver = receiver()
+        if receiver is not None and not getattr(receiver, "__module__", "").startswith("celery."):
+            found.append(receiver)
+    return found
+
+
 def worker_config(
     args: argparse.Namespace, conf: Any, queues: Any = None
 ) -> dict[str, Any]:
@@ -236,6 +302,13 @@ def run_worker(args: argparse.Namespace) -> int:
         if error:
             print(f"error: {error}", file=sys.stderr)
             return 1
+    unsupported = _unsupported_settings(app)
+    if unsupported:
+        print(
+            "warning: Burmese ignores these for now (see docs/operations.md):\n  "
+            + "\n  ".join(unsupported),
+            file=sys.stderr,
+        )
     try:
         config = json.dumps(worker_config(args, conf, app.amqp.queues)).encode()
     except (TypeError, ValueError) as e:

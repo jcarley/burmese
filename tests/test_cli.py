@@ -378,6 +378,43 @@ def test_consumes_task_queues_without_q(burmese):
     assert res.get(timeout=15) == 9
 
 
+def test_unsupported_task_options_and_signals_are_named():
+    from celery import Celery, signals
+
+    app = Celery("t", set_as_current=False)
+    app.conf.task_soft_time_limit = 30
+
+    @app.task(name="a.late", acks_late=True, rate_limit="10/m", shared=False)
+    def late():
+        pass
+
+    @app.task(name="a.plain", shared=False)
+    def plain():
+        pass
+
+    def receiver(**kw):
+        pass
+
+    signals.task_failure.connect(receiver)
+    try:
+        found = cli._unsupported_settings(app)
+    finally:
+        signals.task_failure.disconnect(receiver)
+    assert "acks_late (tasks: a.late)" in found
+    assert "rate_limit (tasks: a.late)" in found
+    # From config, so on every task (shared ones from other test apps too).
+    assert any(f.startswith("soft_time_limit (tasks: a.late, a.plain") for f in found), found
+    assert any("task_failure" in f for f in found), found
+
+    clean = Celery("t2", set_as_current=False)
+
+    @clean.task(name="t.ok", shared=False)
+    def ok():
+        pass
+
+    assert [f for f in cli._unsupported_settings(clean) if "signals" not in f] == []
+
+
 def test_redis_timeouts_mapped_from_celery_config():
     cfg = _config(
         broker_transport_options={"socket_timeout": 7, "socket_connect_timeout": 3},
