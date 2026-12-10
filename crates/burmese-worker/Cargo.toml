@@ -5,7 +5,20 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+burmese-core = { workspace = true }
+burmese-redis = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
 libc = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

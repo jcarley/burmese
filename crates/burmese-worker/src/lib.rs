@@ -1,4 +1,11 @@
 //! Worker supervisor and process pool.
+pub mod config;
+pub mod ipc;
+pub mod pool;
 pub mod sizing;
 
+pub use config::{StartMethod, WorkerConfig, default_hostname};
+pub use pool::{
+    Executor, ExitStatus, Job, Outcome, OutcomeState, PoolError, ProcessPool, Slot, WorkerInfo,
+};
 pub use sizing::{Sizing, cgroup_cpu_limit, cgroup_memory_max, memory_limit_kib, resolve_sizing};

@@ -1,0 +1,87 @@
+//! Worker configuration.
+use crate::sizing::{Sizing, cpu_count, resolve_sizing, system_cpu_limit};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// How worker processes are started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartMethod {
+    /// Forked from the preloaded zygote (copy-on-write sharing of the app).
+    #[default]
+    Fork,
+    /// Each worker process starts fresh and imports the app itself; for
+    /// fork-unsafe environments.
+    Spawn,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// The `-A` app spec.
+    pub app: String,
+    /// The Python interpreter (`sys.executable` of the launcher).
+    pub python: PathBuf,
+    /// Working directory of the child processes (where the app is importable).
+    pub cwd: PathBuf,
+    pub sizing: Sizing,
+    pub start_method: StartMethod,
+    pub queues: Vec<String>,
+    pub hostname: String,
+    pub redis: burmese_redis::RedisConfig,
+    pub restore_interval: Duration,
+    /// `None` waits for running jobs without limit.
+    pub shutdown_timeout: Option<Duration>,
+    /// Celery `worker_max_memory_per_child` (KiB).
+    pub max_memory_per_child_kib: Option<u64>,
+    /// Celery `worker_max_tasks_per_child`.
+    pub max_tasks_per_child: Option<u64>,
+}
+
+impl WorkerConfig {
+    /// Defaults as Celery's worker has them, sized from the cgroup/CPU count.
+    pub fn new(app: impl Into<String>, python: impl Into<PathBuf>) -> Self {
+        Self {
+            app: app.into(),
+            python: python.into(),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            sizing: resolve_sizing(None, None, None, system_cpu_limit(), cpu_count()),
+            start_method: StartMethod::Fork,
+            queues: vec!["celery".into()],
+            hostname: default_hostname(),
+            redis: burmese_redis::RedisConfig::default(),
+            restore_interval: Duration::from_secs(10),
+            shutdown_timeout: None,
+            max_memory_per_child_kib: None,
+            max_tasks_per_child: None,
+        }
+    }
+}
+
+/// `burmese@<host>`, like Celery's `celery@<host>`.
+pub fn default_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into buf.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    let host = if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    } else {
+        String::new()
+    };
+    let host = if host.is_empty() { "localhost" } else { &host };
+    format!("burmese@{host}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let cfg = WorkerConfig::new("proj", "/usr/bin/python3");
+        assert_eq!(cfg.start_method, StartMethod::Fork);
+        assert_eq!(cfg.queues, vec!["celery".to_string()]);
+        assert!(cfg.hostname.starts_with("burmese@") && cfg.hostname.len() > 8);
+        assert_eq!(cfg.restore_interval, Duration::from_secs(10));
+        assert_eq!(cfg.sizing.threads, 8);
+    }
+}

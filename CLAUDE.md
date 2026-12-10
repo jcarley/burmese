@@ -21,7 +21,7 @@ A Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a ma
 
 - `crates/burmese-core`: broker-agnostic types and traits.
 - `crates/burmese-redis`: Redis broker/result backend (the only crate that may use the `redis` crate).
-- `crates/burmese-worker`: worker supervisor and process pool.
+- `crates/burmese-worker`: worker supervisor and process pool (`sizing`, `config`, `ipc`, `pool`). The pool talks to `python -m burmese._child {zygote|worker}` (`python/burmese/_child/`) over newline-delimited JSON on a Unix socket; its integration tests need `BURMESE_PY` (`make test-rust` sets it).
 - `crates/burmese-py`: PyO3 extension, built as `burmese._native` (abi3-py310). Its `extension-module` feature is enabled only by maturin, so plain `cargo build/test` links normally.
 - `python/burmese/`: the Python package (`__init__.py`, `cli.py` stub). `pyproject.toml` configures maturin; `tests/` holds pytest tests.
 - Dev Python is pinned to 3.12 (`.python-version`); `make dev` creates `.venv` with uv and runs `maturin develop`.
