@@ -1,10 +1,14 @@
 //! Worker supervisor and process pool.
 pub mod config;
+pub mod consumer;
+pub mod error;
 pub mod ipc;
 pub mod pool;
 pub mod sizing;
 
 pub use config::{StartMethod, WorkerConfig, default_hostname};
+pub use consumer::{Consumer, build_job};
+pub use error::WorkerError;
 pub use pool::{
     Executor, ExitStatus, Job, Outcome, OutcomeState, PoolError, ProcessPool, Slot, WorkerInfo,
 };

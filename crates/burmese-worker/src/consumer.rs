@@ -1,0 +1,1105 @@
+//! The consumer loop: broker → executor → result backend + task-state store.
+//!
+//! One loop owns receiving. It first holds a free executor slot, then receives
+//! one message, so no message is taken from the broker while nothing could run
+//! it (the slot is the prefetch). Per delivery:
+//!
+//! 1. record `Received`;
+//! 2. unregistered task: ack, store `NotRegistered` failure (Celery's
+//!    `on_unknown_task`);
+//! 3. expired: ack, store `REVOKED`;
+//! 4. ETA in the future: hold it in memory, unacked, until due (then re-check
+//!    `expires`);
+//! 5. otherwise ack (early, as Celery does), record `Started` and run it on the
+//!    held slot in a spawned task that stores the result and records the outcome.
+//!
+//! [`Broker::receive`] is not cancel-safe, so it is never raced against the
+//! shutdown token: it is called with a short timeout and the token is checked
+//! between calls. [`Executor::acquire`] is cancel-safe and is raced against the
+//! token. A started [`Slot::run`] is never cancelled.
+use crate::config::WorkerConfig;
+use crate::error::WorkerError;
+use crate::pool::{Executor, Job, Outcome, OutcomeState, Slot};
+use burmese_core::protocol::TaskMessage;
+use burmese_core::result::{ExceptionInfo, ResultMeta};
+use burmese_core::traits::{
+    Broker, Delivery, DeliveryTag, ResultBackend, TaskEvent, TaskEventKind, TaskStateStore,
+};
+use chrono::{DateTime, Utc};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Longest single `receive`; bounds how late the loop notices shutdown.
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Pause after a broker error before trying again.
+const ERROR_BACKOFF: Duration = Duration::from_secs(1);
+/// Bound on each shutdown `restore`, which retries without a cap under contention.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Length of the `argsrepr`/`kwargsrepr`/result reprs we generate.
+const REPR_MAX_CHARS: usize = 200;
+
+struct Inner {
+    broker: Arc<dyn Broker>,
+    backend: Arc<dyn ResultBackend>,
+    store: Arc<dyn TaskStateStore>,
+    executor: Arc<dyn Executor>,
+    queues: Vec<String>,
+    hostname: String,
+    restore_interval: Duration,
+    shutdown_timeout: Option<Duration>,
+}
+
+pub struct Consumer {
+    inner: Arc<Inner>,
+}
+
+/// An ETA message held in memory (still unacked) until it is due.
+struct Held {
+    expires: Option<Instant>,
+    delivery: Delivery,
+}
+
+/// What to do with a delivery after the receive-time checks.
+enum Accepted {
+    /// Handled (acked and stored); nothing to run.
+    Done,
+    Run(Delivery),
+    Hold {
+        due: Instant,
+        held: Held,
+    },
+}
+
+impl Consumer {
+    pub fn new(
+        broker: Arc<dyn Broker>,
+        backend: Arc<dyn ResultBackend>,
+        store: Arc<dyn TaskStateStore>,
+        executor: Arc<dyn Executor>,
+        cfg: &WorkerConfig,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                broker,
+                backend,
+                store,
+                executor,
+                queues: cfg.queues.clone(),
+                hostname: cfg.hostname.clone(),
+                restore_interval: cfg.restore_interval,
+                shutdown_timeout: cfg.shutdown_timeout,
+            }),
+        }
+    }
+
+    /// Consume until `shutdown` is cancelled, then put ETA-held messages back
+    /// on their queues and wait for running jobs (up to `shutdown_timeout`).
+    ///
+    /// Transient broker/backend/store errors are logged; they never end the loop.
+    pub async fn run(&self, shutdown: CancellationToken) -> Result<(), WorkerError> {
+        tokio::join!(self.inner.sweep(&shutdown), self.inner.consume(&shutdown));
+        Ok(())
+    }
+}
+
+impl Inner {
+    /// Every `restore_interval`, redeliver messages past the visibility timeout.
+    async fn sweep(&self, shutdown: &CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(self.restore_interval) => {}
+            }
+            // Not raced against the token: let a started sweep finish.
+            match self.broker.restore_visible().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("restored {n} message(s) past the visibility timeout"),
+                Err(e) => tracing::warn!("visibility sweep failed: {e}"),
+            }
+        }
+    }
+
+    async fn consume(self: &Arc<Self>, shutdown: &CancellationToken) {
+        // Ordered by (due, arrival).
+        let mut held: BTreeMap<(Instant, u64), Held> = BTreeMap::new();
+        let mut seq = 0u64;
+        let mut jobs: JoinSet<()> = JoinSet::new();
+        let mut idle_slot: Option<Box<dyn Slot>> = None;
+
+        loop {
+            while let Some(r) = jobs.try_join_next() {
+                log_join(r);
+            }
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let slot = match idle_slot.take() {
+                Some(s) => s,
+                None => tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    s = self.executor.acquire() => s,
+                },
+            };
+
+            let now = Instant::now();
+            if let Some(entry) = held.first_entry().filter(|e| e.key().0 <= now) {
+                let Held { expires, delivery } = entry.remove();
+                if expires.is_some_and(|e| e <= now) {
+                    self.revoke(&delivery).await;
+                    idle_slot = Some(slot);
+                } else {
+                    self.dispatch(slot, delivery, &mut jobs).await;
+                }
+                continue;
+            }
+
+            let timeout = held
+                .first_key_value()
+                .map_or(RECEIVE_TIMEOUT, |((due, _), _)| {
+                    due.saturating_duration_since(now).min(RECEIVE_TIMEOUT)
+                });
+            match self.broker.receive(&self.queues, timeout).await {
+                Ok(None) => idle_slot = Some(slot),
+                Ok(Some(d)) if shutdown.is_cancelled() => {
+                    // Received as shutdown began: give it back instead of starting it.
+                    self.restore(&d.tag).await;
+                    drop(slot);
+                    break;
+                }
+                Ok(Some(d)) => match self.accept(d).await {
+                    Accepted::Done => idle_slot = Some(slot),
+                    Accepted::Run(d) => self.dispatch(slot, d, &mut jobs).await,
+                    Accepted::Hold { due, held: h } => {
+                        seq += 1;
+                        held.insert((due, seq), h);
+                        idle_slot = Some(slot);
+                    }
+                },
+                Err(e) => {
+                    tracing::error!("broker receive failed: {e}; retrying in 1s");
+                    idle_slot = Some(slot);
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = tokio::time::sleep(ERROR_BACKOFF) => {}
+                    }
+                }
+            }
+        }
+
+        // Shutdown: stop acquiring, give back ETA-held messages, drain running jobs.
+        drop(idle_slot);
+        for held in held.into_values() {
+            self.restore(&held.delivery.tag).await;
+        }
+        if !jobs.is_empty() {
+            tracing::info!("waiting for {} running task(s) to finish", jobs.len());
+        }
+        let drain = async {
+            while let Some(r) = jobs.join_next().await {
+                log_join(r);
+            }
+        };
+        match self.shutdown_timeout {
+            None => drain.await,
+            Some(limit) => {
+                if tokio::time::timeout(limit, drain).await.is_err() {
+                    tracing::warn!(
+                        "shutdown timeout ({limit:?}) reached with {} task(s) still running",
+                        jobs.len()
+                    );
+                    // Don't abort them: a cancelled run loses its outcome. Whoever
+                    // kills the pool next resolves them, and they still store results.
+                    jobs.detach_all();
+                }
+            }
+        }
+    }
+
+    /// Steps 1–4: record, then reject unregistered/expired or hold an ETA.
+    async fn accept(&self, d: Delivery) -> Accepted {
+        let msg = &d.message;
+        self.record(TaskEvent {
+            name: Some(msg.task.clone()),
+            queue: Some(d.queue.clone()),
+            args_repr: Some(msg.argsrepr.clone().unwrap_or_else(|| args_repr(&msg.args))),
+            kwargs_repr: Some(
+                msg.kwargsrepr
+                    .clone()
+                    .unwrap_or_else(|| truncated_json(&Value::Object(msg.kwargs.clone()))),
+            ),
+            retries: Some(msg.retries),
+            ..event(msg, TaskEventKind::Received)
+        })
+        .await;
+
+        if !self.executor.registered().contains(&msg.task) {
+            tracing::error!("Received unregistered task of type '{}'", msg.task);
+            self.ack(&d.tag).await;
+            let exc = ExceptionInfo {
+                exc_type: "NotRegistered".into(),
+                exc_message: vec![Value::String(msg.task.clone())],
+                exc_module: "celery.exceptions".into(),
+            };
+            let meta = ResultMeta::failure(msg.id.clone(), exc.clone(), None, Utc::now());
+            self.store_result(msg, meta).await;
+            self.record(TaskEvent {
+                exception: Some(exc),
+                ..event(msg, TaskEventKind::Failed)
+            })
+            .await;
+            return Accepted::Done;
+        }
+
+        let now_wall = Utc::now();
+        if msg.expires.is_some_and(|e| e <= now_wall) {
+            self.revoke(&d).await;
+            return Accepted::Done;
+        }
+        match msg.eta.filter(|eta| *eta > now_wall) {
+            Some(eta) => {
+                // Timers run on the tokio clock; convert once, here.
+                let now = Instant::now();
+                let due = to_instant(eta, now_wall, now);
+                let expires = msg.expires.map(|e| to_instant(e, now_wall, now));
+                tracing::debug!("task {}[{}] held until its eta {eta}", msg.task, msg.id);
+                Accepted::Hold {
+                    due,
+                    held: Held {
+                        expires,
+                        delivery: d,
+                    },
+                }
+            }
+            None => Accepted::Run(d),
+        }
+    }
+
+    /// Steps 5–7: ack, record `Started`, run on `slot`, store and record the outcome.
+    async fn dispatch(self: &Arc<Self>, slot: Box<dyn Slot>, d: Delivery, jobs: &mut JoinSet<()>) {
+        let msg = &d.message;
+        if msg.embed.has_workflow() {
+            tracing::warn!(
+                "task {} carries callbacks/chain/chord; workflows are not supported until \
+                 iteration 6 and will not be followed",
+                msg.task
+            );
+        }
+        self.ack(&d.tag).await;
+        let job = build_job(&d, &self.hostname);
+        let this = self.clone();
+        jobs.spawn(async move {
+            let msg = d.message;
+            this.record(TaskEvent {
+                worker: Some(this.hostname.clone()),
+                ..event(&msg, TaskEventKind::Started)
+            })
+            .await;
+            let outcome = slot.run(job).await;
+            this.finish(&msg, outcome).await;
+        });
+    }
+
+    async fn finish(&self, msg: &TaskMessage, o: Outcome) {
+        let exc = || {
+            o.exception.clone().unwrap_or_else(|| ExceptionInfo {
+                exc_type: "Exception".into(),
+                exc_message: Vec::new(),
+                exc_module: "builtins".into(),
+            })
+        };
+        let (meta, ev) = match o.state {
+            OutcomeState::Success => (
+                ResultMeta::success(msg.id.clone(), o.result.clone(), Utc::now()),
+                TaskEvent {
+                    result_repr: Some(truncated_json(&o.result)),
+                    ..event(msg, TaskEventKind::Succeeded)
+                },
+            ),
+            OutcomeState::Failure => (
+                ResultMeta::failure(msg.id.clone(), exc(), o.traceback.clone(), Utc::now()),
+                TaskEvent {
+                    exception: Some(exc()),
+                    traceback: o.traceback.clone(),
+                    ..event(msg, TaskEventKind::Failed)
+                },
+            ),
+            OutcomeState::Retry => (
+                ResultMeta::retry(msg.id.clone(), exc(), o.traceback.clone()),
+                TaskEvent {
+                    exception: Some(exc()),
+                    traceback: o.traceback.clone(),
+                    ..event(msg, TaskEventKind::Retried)
+                },
+            ),
+        };
+        if !msg.ignore_result {
+            self.store_result(msg, meta).await;
+        }
+        self.record(ev).await;
+    }
+
+    /// Ack, store `REVOKED` (expired) and record it.
+    async fn revoke(&self, d: &Delivery) {
+        let msg = &d.message;
+        tracing::info!("discarding expired task {}[{}]", msg.task, msg.id);
+        self.ack(&d.tag).await;
+        self.store_result(msg, ResultMeta::revoked(msg.id.clone(), Utc::now()))
+            .await;
+        self.record(event(msg, TaskEventKind::Revoked)).await;
+    }
+
+    async fn ack(&self, tag: &DeliveryTag) {
+        // Early ack: the task runs even if the ack fails (it may be redelivered
+        // after the visibility timeout).
+        if let Err(e) = self.broker.ack(tag).await {
+            tracing::error!("ack of {} failed: {e}", tag.0);
+        }
+    }
+
+    async fn restore(&self, tag: &DeliveryTag) {
+        match tokio::time::timeout(RESTORE_TIMEOUT, self.broker.restore(tag)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("restoring {} failed: {e}", tag.0),
+            Err(_) => tracing::error!(
+                "restoring {} timed out; the visibility sweep will redeliver it",
+                tag.0
+            ),
+        }
+    }
+
+    async fn store_result(&self, msg: &TaskMessage, mut meta: ResultMeta) {
+        // Celery adds these to the stored meta when the request has them.
+        meta.group_id = msg.group.clone();
+        meta.parent_id = msg.parent_id.clone();
+        if let Err(e) = self.backend.store(&meta).await {
+            tracing::error!("storing the result of {} failed: {e}", msg.id);
+        }
+    }
+
+    async fn record(&self, ev: TaskEvent) {
+        if let Err(e) = self.store.record(&ev).await {
+            tracing::warn!("recording {:?} for {} failed: {e}", ev.kind, ev.task_id);
+        }
+    }
+}
+
+fn event(msg: &TaskMessage, kind: TaskEventKind) -> TaskEvent {
+    TaskEvent {
+        task_id: msg.id.clone(),
+        kind,
+        at: Utc::now(),
+        name: None,
+        queue: None,
+        worker: None,
+        args_repr: None,
+        kwargs_repr: None,
+        retries: None,
+        result_repr: None,
+        exception: None,
+        traceback: None,
+    }
+}
+
+fn log_join(r: Result<(), JoinError>) {
+    if let Err(e) = r {
+        tracing::error!("task runner ended abnormally: {e}");
+    }
+}
+
+/// The tokio instant `t` (wall clock) falls at; past times map to `now`.
+fn to_instant(t: DateTime<Utc>, now_wall: DateTime<Utc>, now: Instant) -> Instant {
+    now + (t - now_wall).to_std().unwrap_or(Duration::ZERO)
+}
+
+fn truncated_json(v: &Value) -> String {
+    v.to_string().chars().take(REPR_MAX_CHARS).collect()
+}
+
+/// `argsrepr` when the message has none: the args as JSON, cut to 200 chars.
+fn args_repr(args: &[Value]) -> String {
+    truncated_json(&Value::Array(args.to_vec()))
+}
+
+/// The job for `d`: `request` is Celery's request context, built like Celery's
+/// `Request`: the message headers plus delivery details and the embed fields.
+pub fn build_job(d: &Delivery, hostname: &str) -> Job {
+    let msg = &d.message;
+    let mut req: Map<String, Value> = msg.headers.clone();
+    let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::String);
+    for key in ["eta", "expires", "timelimit", "origin"] {
+        req.entry(key).or_insert(Value::Null);
+    }
+    req.insert("id".into(), json!(msg.id));
+    req.insert("task".into(), json!(msg.task));
+    req.insert("retries".into(), json!(msg.retries));
+    req.insert("root_id".into(), opt(&msg.root_id));
+    req.insert("parent_id".into(), opt(&msg.parent_id));
+    req.insert("group".into(), opt(&msg.group));
+    req.insert(
+        "delivery_info".into(),
+        json!({
+            "exchange": msg.delivery_info.exchange,
+            "routing_key": msg.delivery_info.routing_key,
+            "priority": msg.priority.unwrap_or(0),
+            "redelivered": msg.delivery_info.redelivered,
+        }),
+    );
+    req.insert("reply_to".into(), opt(&msg.reply_to));
+    req.insert("correlation_id".into(), opt(&msg.correlation_id));
+    req.insert("hostname".into(), json!(hostname));
+    let embed = |v: &Option<Value>| v.clone().unwrap_or(Value::Null);
+    req.insert("callbacks".into(), embed(&msg.embed.callbacks));
+    req.insert("errbacks".into(), embed(&msg.embed.errbacks));
+    req.insert("chain".into(), embed(&msg.embed.chain));
+    req.insert("chord".into(), embed(&msg.embed.chord));
+    Job {
+        id: msg.id.clone(),
+        task: msg.task.clone(),
+        args: msg.args.clone(),
+        kwargs: msg.kwargs.clone(),
+        request: Value::Object(req),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::{OutcomeState, Slot};
+    use base64::Engine;
+    use burmese_core::memory::{MemoryBackend, MemoryBroker, MemoryStateStore};
+    use burmese_core::state::TaskState;
+    use chrono::DateTime;
+    use serde_json::json;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    type Script = Box<dyn Fn(&Job) -> Outcome + Send + Sync>;
+
+    struct FakeExecutor {
+        registered: HashSet<String>,
+        permits: Arc<Semaphore>,
+        script: Script,
+        /// When set, every job waits for a permit from here before returning.
+        gate: Option<Arc<Semaphore>>,
+        runs: Mutex<Vec<(Job, Instant)>>,
+    }
+
+    impl FakeExecutor {
+        fn new(concurrency: usize, script: Script) -> Self {
+            Self {
+                registered: ["t.add", "t.boom", "t.retry", "t.block"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                permits: Arc::new(Semaphore::new(concurrency)),
+                script,
+                gate: None,
+                runs: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn run_count(&self) -> usize {
+            self.runs.lock().unwrap().len()
+        }
+    }
+
+    struct FakeSlot {
+        exec: Arc<FakeExecutor>,
+        _permit: OwnedSemaphorePermit,
+    }
+
+    /// `Executor` over an `Arc` so slots can reach back into the executor.
+    struct ArcExec(Arc<FakeExecutor>);
+
+    #[async_trait::async_trait]
+    impl Executor for ArcExec {
+        fn registered(&self) -> &HashSet<String> {
+            &self.0.registered
+        }
+
+        async fn acquire(&self) -> Box<dyn Slot> {
+            let permit = self.0.permits.clone().acquire_owned().await.unwrap();
+            Box::new(FakeSlot {
+                exec: self.0.clone(),
+                _permit: permit,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Slot for FakeSlot {
+        async fn run(self: Box<Self>, job: Job) -> Outcome {
+            self.exec
+                .runs
+                .lock()
+                .unwrap()
+                .push((job.clone(), Instant::now()));
+            if let Some(gate) = &self.exec.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            (self.exec.script)(&job)
+        }
+    }
+
+    fn outcome(job: &Job, state: OutcomeState, result: Value) -> Outcome {
+        let exception = (state != OutcomeState::Success).then(|| ExceptionInfo {
+            exc_type: "RuntimeError".into(),
+            exc_message: vec![json!("nope")],
+            exc_module: "builtins".into(),
+        });
+        Outcome {
+            id: job.id.clone(),
+            state,
+            result: if state == OutcomeState::Success {
+                result
+            } else {
+                Value::Null
+            },
+            exception,
+            traceback: (state != OutcomeState::Success).then(|| "Traceback...".to_string()),
+        }
+    }
+
+    fn add_script() -> Script {
+        Box::new(|job| {
+            let sum: i64 = job.args.iter().filter_map(Value::as_i64).sum();
+            outcome(job, OutcomeState::Success, json!(sum))
+        })
+    }
+
+    #[derive(Default)]
+    struct Msg {
+        eta: Option<DateTime<Utc>>,
+        expires: Option<DateTime<Utc>>,
+        ignore_result: bool,
+        argsrepr: bool,
+    }
+
+    fn message(id: &str, task: &str, args: Value, m: Msg) -> Vec<u8> {
+        let body =
+            json!([args, {}, {"callbacks": null, "errbacks": null, "chain": null, "chord": null}]);
+        let body = base64::engine::general_purpose::STANDARD.encode(body.to_string());
+        let ts = |t: Option<DateTime<Utc>>| t.map(|t| t.to_rfc3339());
+        let mut headers = json!({
+            "lang": "py", "task": task, "id": id, "shadow": null,
+            "eta": ts(m.eta), "expires": ts(m.expires), "group": null, "group_index": null,
+            "retries": 0, "timelimit": [null, null], "root_id": id, "parent_id": null,
+            "origin": "gen1@host", "ignore_result": m.ignore_result, "stamps": {},
+        });
+        if m.argsrepr {
+            headers["argsrepr"] = json!("(2, 3)");
+            headers["kwargsrepr"] = json!("{}");
+        }
+        json!({
+            "body": body,
+            "content-encoding": "utf-8",
+            "content-type": "application/json",
+            "headers": headers,
+            "properties": {
+                "correlation_id": id,
+                "reply_to": "reply-1",
+                "delivery_mode": 2,
+                "delivery_info": {"exchange": "", "routing_key": "celery"},
+                "priority": 0,
+                "body_encoding": "base64",
+                "delivery_tag": format!("tag-{id}"),
+            },
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    struct Harness {
+        broker: Arc<MemoryBroker>,
+        backend: Arc<MemoryBackend>,
+        store: Arc<MemoryStateStore>,
+        exec: Arc<FakeExecutor>,
+        shutdown: CancellationToken,
+        handle: JoinHandle<Result<(), WorkerError>>,
+    }
+
+    fn cfg() -> WorkerConfig {
+        let mut cfg = WorkerConfig::new("proj", "python");
+        cfg.hostname = "burmese@test".into();
+        cfg
+    }
+
+    fn start(broker: Arc<MemoryBroker>, exec: FakeExecutor) -> Harness {
+        start_with(broker, exec, cfg())
+    }
+
+    fn start_with(broker: Arc<MemoryBroker>, exec: FakeExecutor, cfg: WorkerConfig) -> Harness {
+        let backend = Arc::new(MemoryBackend::new());
+        let store = Arc::new(MemoryStateStore::new());
+        let exec = Arc::new(exec);
+        let consumer = Consumer::new(
+            broker.clone(),
+            backend.clone(),
+            store.clone(),
+            Arc::new(ArcExec(exec.clone())),
+            &cfg,
+        );
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let handle = tokio::spawn(async move { consumer.run(token).await });
+        Harness {
+            broker,
+            backend,
+            store,
+            exec,
+            shutdown,
+            handle,
+        }
+    }
+
+    impl Harness {
+        async fn record(&self, id: &str) -> Option<burmese_core::traits::TaskRecord> {
+            self.store.get(id).await.unwrap()
+        }
+
+        /// Polls (in virtual time) until `id` reaches `state`.
+        async fn wait_state(&self, id: &str, state: TaskState) {
+            for _ in 0..1000 {
+                if self.record(id).await.is_some_and(|r| r.state == state) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{id} never reached {state:?}: {:?}", self.record(id).await);
+        }
+
+        async fn stop(self) {
+            self.shutdown.cancel();
+            self.handle.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn success_path_acks_records_and_stores() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("a", "t.add", json!([2, 3]), Msg::default()),
+        );
+        let h = start(broker, FakeExecutor::new(2, add_script()));
+        h.wait_state("a", TaskState::Success).await;
+        assert_eq!(h.broker.unacked_count(), 0);
+        let meta = h.backend.stored("a").unwrap();
+        assert_eq!(
+            (meta.status, meta.result.clone()),
+            (TaskState::Success, json!(5))
+        );
+        let r = h.record("a").await.unwrap();
+        assert!(r.started_at.is_some() && r.received_at.is_some());
+        assert_eq!(r.worker.as_deref(), Some("burmese@test"));
+        assert_eq!(r.name.as_deref(), Some("t.add"));
+        assert_eq!(r.queue.as_deref(), Some("celery"));
+        // No argsrepr header: JSON of the args.
+        assert_eq!(r.args_repr.as_deref(), Some("[2,3]"));
+        assert_eq!(r.kwargs_repr.as_deref(), Some("{}"));
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn argsrepr_comes_from_headers() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            argsrepr: true,
+            ..Msg::default()
+        };
+        broker.push("celery", &message("a", "t.add", json!([2, 3]), m));
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("a", TaskState::Success).await;
+        assert_eq!(
+            h.record("a").await.unwrap().args_repr.as_deref(),
+            Some("(2, 3)")
+        );
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_path_stores_failure() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push("celery", &message("b", "t.boom", json!([]), Msg::default()));
+        let script: Script = Box::new(|job| outcome(job, OutcomeState::Failure, Value::Null));
+        let h = start(broker, FakeExecutor::new(1, script));
+        h.wait_state("b", TaskState::Failure).await;
+        let meta = h.backend.stored("b").unwrap();
+        assert_eq!(meta.status, TaskState::Failure);
+        assert_eq!(meta.result["exc_type"], json!("RuntimeError"));
+        assert_eq!(meta.traceback.as_deref(), Some("Traceback..."));
+        assert!(meta.date_done.is_some());
+        let r = h.record("b").await.unwrap();
+        assert_eq!(r.exception.unwrap().exc_type, "RuntimeError");
+        assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_path_stores_retry_state() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("c", "t.retry", json!([]), Msg::default()),
+        );
+        let script: Script = Box::new(|job| outcome(job, OutcomeState::Retry, Value::Null));
+        let h = start(broker, FakeExecutor::new(1, script));
+        h.wait_state("c", TaskState::Retry).await;
+        let meta = h.backend.stored("c").unwrap();
+        assert_eq!(meta.status, TaskState::Retry);
+        assert_eq!(meta.result["exc_message"], json!(["nope"]));
+        assert!(meta.date_done.is_none());
+        assert_eq!(h.record("c").await.unwrap().retries, 1);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unregistered_task_acked_and_fails_not_registered() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("d", "nope.missing", json!([]), Msg::default()),
+        );
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("d", TaskState::Failure).await;
+        let meta = h.backend.stored("d").unwrap();
+        assert_eq!(meta.status, TaskState::Failure);
+        assert_eq!(
+            meta.result,
+            json!({"exc_type": "NotRegistered", "exc_message": ["nope.missing"], "exc_module": "celery.exceptions"})
+        );
+        assert_eq!(meta.traceback, None);
+        assert_eq!(h.broker.unacked_count(), 0);
+        assert_eq!(h.exec.run_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_task_is_revoked_without_running() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            expires: Some(Utc::now() - chrono::Duration::seconds(5)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("e", "t.add", json!([1, 1]), m));
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("e", TaskState::Revoked).await;
+        let meta = h.backend.stored("e").unwrap();
+        assert_eq!(meta.status, TaskState::Revoked);
+        assert_eq!(meta.result["exc_type"], json!("TaskRevokedError"));
+        assert_eq!(h.broker.unacked_count(), 0);
+        assert_eq!(h.exec.run_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_task_held_then_run() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            eta: Some(Utc::now() + chrono::Duration::milliseconds(300)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("f", "t.add", json!([1, 2]), m));
+        let t0 = Instant::now();
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("f", TaskState::Received).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(t0.elapsed() < Duration::from_millis(300));
+        assert_eq!(h.broker.unacked_count(), 1, "held unacked before the eta");
+        assert_eq!(h.exec.run_count(), 0);
+        h.wait_state("f", TaskState::Success).await;
+        let ran_at = h.exec.runs.lock().unwrap()[0].1;
+        // Lenient: real time between the test's and the consumer's Utc::now()
+        // shortens the virtual delay. The +100ms checks above prove the hold.
+        assert!(
+            ran_at - t0 >= Duration::from_millis(200),
+            "{:?}",
+            ran_at - t0
+        );
+        assert!(
+            ran_at - t0 < Duration::from_millis(400),
+            "{:?}",
+            ran_at - t0
+        );
+        assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_task_expiring_while_held_is_revoked() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            eta: Some(Utc::now() + chrono::Duration::milliseconds(300)),
+            expires: Some(Utc::now() + chrono::Duration::milliseconds(100)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("g", "t.add", json!([1, 2]), m));
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("g", TaskState::Revoked).await;
+        assert_eq!(h.exec.run_count(), 0);
+        assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_restores_eta_held() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            eta: Some(Utc::now() + chrono::Duration::hours(1)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("h", "t.add", json!([1, 2]), m));
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("h", TaskState::Received).await;
+        assert_eq!(
+            (h.broker.queue_len("celery"), h.broker.unacked_count()),
+            (0, 1)
+        );
+        let broker = h.broker.clone();
+        let exec = h.exec.clone();
+        h.stop().await;
+        assert_eq!(broker.queue_len("celery"), 1);
+        assert_eq!(broker.unacked_count(), 0);
+        assert_eq!(exec.run_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ignore_result_skips_store() {
+        let broker = Arc::new(MemoryBroker::new());
+        let m = Msg {
+            ignore_result: true,
+            ..Msg::default()
+        };
+        broker.push("celery", &message("i", "t.add", json!([2, 3]), m));
+        let h = start(broker, FakeExecutor::new(1, add_script()));
+        h.wait_state("i", TaskState::Success).await;
+        assert!(h.backend.stored("i").is_none());
+        assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backpressure_takes_no_extra_messages() {
+        let broker = Arc::new(MemoryBroker::new());
+        for id in ["j1", "j2", "j3"] {
+            broker.push("celery", &message(id, "t.block", json!([]), Msg::default()));
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        let h = start(broker, exec);
+        h.wait_state("j1", TaskState::Started).await;
+        // Plenty of (virtual) time for an eager consumer to over-fetch.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(h.broker.queue_len("celery"), 2);
+        assert_eq!(h.broker.unacked_count(), 0);
+        assert_eq!(h.exec.run_count(), 1);
+        gate.add_permits(3);
+        h.wait_state("j3", TaskState::Success).await;
+        assert_eq!(h.exec.run_count(), 3);
+        assert_eq!(h.broker.queue_len("celery"), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_running_jobs() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("k", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        let h = start(broker, exec);
+        h.wait_state("k", TaskState::Started).await;
+        h.shutdown.cancel();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!h.handle.is_finished(), "returned with a job running");
+        gate.add_permits(1);
+        h.handle.await.unwrap().unwrap();
+        assert_eq!(h.backend.stored("k").unwrap().status, TaskState::Success);
+    }
+
+    /// Fails the first `fail_receives` receives and every sweep; counts sweeps.
+    struct FlakyBroker {
+        inner: MemoryBroker,
+        fail_receives: Mutex<usize>,
+        sweeps: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Broker for FlakyBroker {
+        async fn receive(
+            &self,
+            queues: &[String],
+            timeout: Duration,
+        ) -> Result<Option<Delivery>, burmese_core::traits::BrokerError> {
+            let failing = {
+                let mut n = self.fail_receives.lock().unwrap();
+                let failing = *n > 0;
+                *n = n.saturating_sub(1);
+                failing
+            };
+            if failing {
+                return Err(burmese_core::traits::BrokerError::Message("down".into()));
+            }
+            self.inner.receive(queues, timeout).await
+        }
+        async fn ack(&self, tag: &DeliveryTag) -> Result<(), burmese_core::traits::BrokerError> {
+            self.inner.ack(tag).await
+        }
+        async fn restore(
+            &self,
+            tag: &DeliveryTag,
+        ) -> Result<(), burmese_core::traits::BrokerError> {
+            self.inner.restore(tag).await
+        }
+        async fn restore_visible(&self) -> Result<usize, burmese_core::traits::BrokerError> {
+            self.sweeps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(burmese_core::traits::BrokerError::Message(
+                "sweep failed".into(),
+            ))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broker_errors_back_off_and_sweep_errors_continue() {
+        let broker = Arc::new(FlakyBroker {
+            inner: MemoryBroker::new(),
+            fail_receives: Mutex::new(2),
+            sweeps: 0.into(),
+        });
+        broker.inner.push(
+            "celery",
+            &message("m", "t.add", json!([2, 3]), Msg::default()),
+        );
+        let backend = Arc::new(MemoryBackend::new());
+        let store = Arc::new(MemoryStateStore::new());
+        let exec = Arc::new(FakeExecutor::new(1, add_script()));
+        let consumer = Consumer::new(
+            broker.clone(),
+            backend.clone(),
+            store.clone(),
+            Arc::new(ArcExec(exec)),
+            &cfg(),
+        );
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let t0 = Instant::now();
+        let handle = tokio::spawn(async move { consumer.run(token).await });
+        let mut done = false;
+        for _ in 0..1000 {
+            if store
+                .get("m")
+                .await
+                .unwrap()
+                .is_some_and(|r| r.state == TaskState::Success)
+            {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(done, "task never succeeded after broker errors");
+        // Two failed receives, each followed by a 1s backoff.
+        assert!(t0.elapsed() >= Duration::from_secs(2), "{:?}", t0.elapsed());
+        // Sweeps run every restore_interval (10s) and survive their errors.
+        tokio::time::sleep(Duration::from_secs(25)).await;
+        assert_eq!(broker.sweeps.load(std::sync::atomic::Ordering::SeqCst), 2);
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_timeout_returns_without_cancelling_jobs() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("n", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        let mut c = cfg();
+        c.shutdown_timeout = Some(Duration::from_secs(1));
+        let mut h = start_with(broker, exec, c);
+        h.wait_state("n", TaskState::Started).await;
+        let t0 = Instant::now();
+        h.shutdown.cancel();
+        (&mut h.handle).await.unwrap().unwrap();
+        assert!(t0.elapsed() >= Duration::from_secs(1));
+        assert!(h.backend.stored("n").is_none());
+        // The detached job keeps going and still stores its result.
+        gate.add_permits(1);
+        h.wait_state("n", TaskState::Success).await;
+        assert_eq!(h.backend.stored("n").unwrap().status, TaskState::Success);
+    }
+
+    #[test]
+    fn build_job_has_the_runner_request_shape() {
+        let raw = message("x", "t.add", json!([2, 3]), Msg::default());
+        let (envelope, message) = burmese_core::protocol::parse_envelope(&raw).unwrap();
+        let d = Delivery {
+            tag: DeliveryTag("tag-x".into()),
+            queue: "celery".into(),
+            envelope,
+            message,
+        };
+        let job = build_job(&d, "burmese@test");
+        assert_eq!((job.id.as_str(), job.task.as_str()), ("x", "t.add"));
+        assert_eq!(job.args, vec![json!(2), json!(3)]);
+        let req = job.request.as_object().unwrap();
+        // Every key of tests/test_child_runner.py's job() request.
+        for key in [
+            "id",
+            "task",
+            "root_id",
+            "parent_id",
+            "group",
+            "retries",
+            "eta",
+            "expires",
+            "timelimit",
+            "origin",
+            "delivery_info",
+            "reply_to",
+            "correlation_id",
+            "hostname",
+            "callbacks",
+            "errbacks",
+            "chain",
+            "chord",
+        ] {
+            assert!(req.contains_key(key), "missing {key}");
+        }
+        assert_eq!(req["id"], json!("x"));
+        assert_eq!(req["root_id"], json!("x"));
+        assert_eq!(req["retries"], json!(0));
+        assert_eq!(req["hostname"], json!("burmese@test"));
+        assert_eq!(req["reply_to"], json!("reply-1"));
+        assert_eq!(req["correlation_id"], json!("x"));
+        assert_eq!(
+            req["delivery_info"],
+            json!({"exchange": "", "routing_key": "celery", "priority": 0, "redelivered": false})
+        );
+        assert_eq!(req["callbacks"], Value::Null);
+    }
+
+    #[test]
+    fn repr_fallback_truncates_on_char_boundary() {
+        let args = vec![json!("é".repeat(300))];
+        let r = args_repr(&args);
+        assert_eq!(r.chars().count(), 200);
+    }
+}

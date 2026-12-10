@@ -122,8 +122,10 @@ name = "burmese-worker"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "burmese-core",
  "burmese-redis",
+ "chrono",
  "libc",
  "serde",
  "serde_json",
