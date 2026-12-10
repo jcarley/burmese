@@ -70,8 +70,9 @@ def django_app():
     return app
 
 
-# Later tasks parametrize the worker over ["celery", "burmese"] by adding
-# `params=["celery", "burmese"]` to this fixture; `request.param` is the switch.
+# Modules parametrize the worker with
+# `pytest.mark.parametrize("worker_kind", ["celery", "burmese"], indirect=True)`;
+# `request.param` is the switch (default: real Celery).
 @pytest.fixture
 def worker_kind(request):
     return getattr(request, "param", "celery")

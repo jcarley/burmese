@@ -23,3 +23,7 @@ features = ["extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    # Celery 5.3's producer calls utcnow() (fixed in later releases); seen in `make test-matrix`.
+    "ignore:datetime.datetime.utcnow:DeprecationWarning:celery.app.base",
+]

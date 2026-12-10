@@ -17,14 +17,20 @@ Burmese is a Rust replacement for the Python background job runner [Celery](http
 
 ## Current state
 
-A Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a maturin-built Python package.
+The worker MVP exists: a Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a maturin-built Python package, interoperating with real Celery 5.3 and 5.7 producers and workers on the same Redis.
 
-- `crates/burmese-core`: broker-agnostic types and traits.
-- `crates/burmese-redis`: Redis broker/result backend (the only crate that may use the `redis` crate).
-- `crates/burmese-worker`: worker supervisor and process pool (`sizing`, `config`, `ipc`, `pool`). The pool talks to `python -m burmese._child {zygote|worker}` (`python/burmese/_child/`) over newline-delimited JSON on a Unix socket; its integration tests need `BURMESE_PY` (`make test-rust` sets it).
+- `crates/burmese-core`: broker-agnostic types and traits (protocol v2 parsing, result meta, task states, in-memory fakes).
+- `crates/burmese-redis`: Redis broker/result backend/task state store (the only crate that may use the `redis` crate or name Redis keys).
+- `crates/burmese-worker`: tokio supervisor, consumer loop, cgroup v2 sizing, and the M×N process pool (zygote-forked processes × threads, memory guard).
 - `crates/burmese-py`: PyO3 extension, built as `burmese._native` (abi3-py310). Its `extension-module` feature is enabled only by maturin, so plain `cargo build/test` links normally.
-- `python/burmese/`: the Python package. `cli.py` is the `burmese -A APP worker` CLI (also `python -m burmese`); it loads the app only to read config, then calls `_native.run_worker`, which runs `burmese_worker::run` (tokio supervisor, zygote-forked pool, consumer, SIGINT/SIGTERM warm then cold shutdown). `_child/` holds the zygote and worker-process code. `pyproject.toml` configures maturin; `tests/` holds pytest tests (`tests/workers.py` starts Celery or Burmese workers as subprocesses).
+- `python/burmese/`: the Python package: `cli.py` (`burmese -A APP worker`), `_child/` (zygote and task runner). `pyproject.toml` configures maturin.
 - Dev Python is pinned to 3.12 (`.python-version`); `make dev` creates `.venv` with uv and runs `maturin develop`.
+
+Running the worker: `make dev`, then `cd testapps/django_app && burmese -A proj worker`. Flags follow Celery: `-c` is total concurrency, `-Q`, `-n`, `-l`; plus the M×N zygote model flags `--processes` (default: cgroup v2 CPU limit, else CPU count), `--threads` (default `ceil(c / processes)`, else 8) and `--start-method fork|spawn` (default fork from the preloaded zygote). `result_backend` may be unset (results are then not stored). Redis for tests: `make up`.
+
+Test layout:
+- Rust: unit tests in each crate, integration tests in `crates/*/tests/` (Redis-backed ones need `make up`; some need `BURMESE_PY`, set by `make test-rust`). Golden Celery wire fixtures live in `crates/burmese-core/tests/fixtures/celery-{5.3,5.7}/` (`make fixtures` recaptures them).
+- Python (`tests/`): `conftest.py` and `workers.py` are the harness (sample Django app in `testapps/django_app`, real Celery/Burmese worker subprocesses). `test_celery_baseline.py` runs every Celery baseline test against both workers; `test_e2e_interop.py` covers mixed fleets, restore after a crash, round-trips and the PSS memory comparison (Linux only: `make test-linux-memory` runs it in a Docker container, `tests/linux/Dockerfile`).
 
 New crates go under `crates/` and are picked up by the `members` glob. Update this file as more pieces land.
 
@@ -36,6 +42,9 @@ make test                            # test-rust + test-python
 make test-rust                       # cargo test --workspace (exports BURMESE_PY=.venv/bin/python)
 make test-python                     # uv run pytest tests
 make lint                            # cargo fmt --check + clippy -D warnings
+make test-matrix                     # make test on Celery 5.3.6 (.matrix-venv-5.3) and latest 5.7 (.venv)
+make test-linux-memory               # Linux container (2 CPUs, 2 GiB): PSS memory test, Burmese vs Celery
+make fixtures                        # recapture golden wire fixtures from real Celery 5.3 and 5.7
 
 cargo build --workspace              # build the whole workspace
 cargo test -p <crate> <test_name>    # run a single Rust test (substring match on test path)

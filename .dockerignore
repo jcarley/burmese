@@ -1,0 +1,10 @@
+target/
+.venv/
+.fixtures-venv-*/
+.matrix-venv-*/
+.claude/
+.superpowers/
+.git/
+**/__pycache__/
+**/*.so
+testapps/django_app/db.sqlite3

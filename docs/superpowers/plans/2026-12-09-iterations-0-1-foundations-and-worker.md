@@ -379,7 +379,7 @@ pub struct MemoryBackend; pub struct MemoryStateStore;   // implement the traits
   - `Received` sets `received_at`, name, queue, args/kwargs reprs and retries.
   - `Started` sets `started_at` and worker.
   - Terminal kinds set `finished_at`, result or exception, and traceback.
-  - `Retried` sets state `Retry` and increments `retries`.
+  - `Retried` sets state `Retry` and sets `retries` to `max(existing, event.retries + 1)` (order-independent; R14).
   - State maps from the kind: `Received → Received`, `Started → Started`, `Succeeded → Success`, `Failed → Failure`, `Retried → Retry`, `Revoked → Revoked`.
   - A later `Received` for the same id (the retry's new message) resets state to `Received` and keeps the history fields.
 

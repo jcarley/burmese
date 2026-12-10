@@ -2,7 +2,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures
+.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures test-matrix test-linux-memory
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -15,11 +15,15 @@ dev: ## Create the venv and build/install burmese in develop mode
 
 test: test-rust test-python ## Run Rust and Python tests
 
+# Overridden by test-matrix to run against another venv.
+BURMESE_PY ?= $(CURDIR)/.venv/bin/python
+PYTEST ?= uv run pytest
+
 test-rust: ## Run Rust workspace tests
-	BURMESE_PY=$(CURDIR)/.venv/bin/python cargo test --workspace
+	BURMESE_PY=$(BURMESE_PY) cargo test --workspace
 
 test-python: ## Run Python tests
-	uv run pytest tests
+	$(PYTEST) tests
 
 lint: ## Check formatting and run clippy
 	cargo fmt --all --check
@@ -45,3 +49,32 @@ FIXTURES_DIR := crates/burmese-core/tests/fixtures
 fixtures: ## Capture golden wire fixtures from real Celery 5.3 and 5.7 (needs `make up`)
 	./tests/capture_all.sh 5.3 'celery[redis]==5.3.6 kombu<5.4 billiard<4.3' $(FIXTURES_DIR)
 	./tests/capture_all.sh 5.7 'celery[redis]>=5.7,<5.8' $(FIXTURES_DIR)
+
+# redis-py 5.3.x guards PubSub commands with a non-reentrant Lock; Celery 5.3's
+# AsyncResult.__del__ unsubscribes from a GC finalizer, which can deadlock the
+# producer (test) process mid-subscribe. 5.2 has no such lock (6.x+ uses an RLock).
+CELERY_53 := 'celery[redis]==5.3.6' 'kombu<5.4' 'billiard<4.3' 'redis<5.3'
+CELERY_57 := 'celery[redis]>=5.7,<5.8'
+MATRIX_VENV_53 := .matrix-venv-5.3
+
+test-matrix: ## Run `make test` on Celery 5.3.6 (throwaway venv) and latest 5.7 (.venv); needs `make up`
+	@test -d $(MATRIX_VENV_53) || uv venv --python 3.12 $(MATRIX_VENV_53)
+	uv pip install --python $(MATRIX_VENV_53)/bin/python maturin -e '.[test]' $(CELERY_53)
+	VIRTUAL_ENV=$(CURDIR)/$(MATRIX_VENV_53) $(MATRIX_VENV_53)/bin/maturin develop
+	$(MATRIX_VENV_53)/bin/python -c 'import celery, redis; assert celery.__version__ == "5.3.6", celery.__version__; print("celery", celery.__version__, "redis-py", redis.__version__)'
+	$(MAKE) test BURMESE_PY=$(CURDIR)/$(MATRIX_VENV_53)/bin/python PYTEST='$(MATRIX_VENV_53)/bin/python -m pytest'
+	uv pip install --upgrade $(CELERY_57)
+	.venv/bin/python -c 'import celery, redis; assert celery.__version__.startswith("5.7."), celery.__version__; print("celery", celery.__version__, "redis-py", redis.__version__)'
+	$(MAKE) test
+
+# The container joins the Redis container's network namespace (no host port
+# forwarding in the path) and uses DB 14, so it never collides with host runs on DB 15.
+LINUX_IMAGE := burmese-linux-test
+REDIS_CONTAINER = $(shell $(COMPOSE) ps -q redis)
+
+test-linux-memory: ## Build a Linux image and run the PSS memory test vs Celery (2 CPUs, 2 GiB); needs `make up`
+	@test -n "$(REDIS_CONTAINER)" || { echo "Redis is not running; run 'make up'"; exit 1; }
+	docker build -t $(LINUX_IMAGE) -f tests/linux/Dockerfile .
+	docker run --rm --cpus 2 --memory 2g --network container:$(REDIS_CONTAINER) \
+		-e BURMESE_TEST_REDIS_URL=redis://localhost:6379/14 \
+		$(LINUX_IMAGE) pytest tests/test_e2e_interop.py -k memory -s -rs

@@ -1,0 +1,204 @@
+"""End-to-end interop: Burmese workers next to real Celery producers/workers on one Redis."""
+
+import os
+import re
+import signal
+import sys
+import time
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import UUID
+
+import pytest
+from workers import start_burmese_worker, start_celery_worker, stop_worker, wait_for
+
+
+def _tasks():
+    from sampleapp import tasks
+
+    return tasks
+
+
+def _start_celery(concurrency, log_path, timeout=60):
+    proc = start_celery_worker(concurrency=concurrency, log_path=log_path)
+
+    def ready():
+        if proc.poll() is not None:
+            raise RuntimeError(f"celery worker exited early:\n{log_path.read_text()}")
+        return " ready." in log_path.read_text(errors="replace")
+
+    try:
+        wait_for(ready, timeout=timeout)
+    except BaseException:
+        stop_worker(proc)
+        raise
+    return proc
+
+
+@pytest.fixture
+def burmese_worker(django_app, tmp_path):
+    proc = start_burmese_worker(concurrency=2, log_path=tmp_path / "burmese-worker.log")
+    try:
+        yield proc
+    finally:
+        stop_worker(proc)
+
+
+def test_types_roundtrip(django_app, burmese_worker):
+    value = {
+        "dt": datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        "d": Decimal("1.50"),
+        "u": UUID(int=1),
+        "s": "ünïcødé 🐍",
+        "big": "ü🐍" * (2**20 // 2),
+    }
+    got = _tasks().echo.delay(value).get(timeout=30)
+    assert got == value
+
+
+def test_noisy_task_does_not_break_ipc(django_app, burmese_worker):
+    t = _tasks()
+    assert t.noisy.delay().get(timeout=15) == "quiet"
+    assert t.add.delay(2, 2).get(timeout=10) == 4
+
+
+def test_dashboard_records_lifecycle(django_app, burmese_worker, redis_client):
+    r = _tasks().retry_then_succeed.delay()
+    assert r.get(timeout=30) == "ok after 2"
+    key = f"burmese:task:{r.id}"
+    # The record is written by the worker around storing the result: poll.
+    wait_for(lambda: redis_client.hget(key, "state") == b"SUCCESS", timeout=10)
+    rec = redis_client.hgetall(key)
+    assert rec[b"state"] == b"SUCCESS"
+    assert rec[b"retries"] == b"2"
+
+
+def test_mixed_fleet_exactly_once(django_app, redis_client, tmp_path):
+    t = _tasks()
+    celery_log = tmp_path / "celery-worker.log"
+    celery = _start_celery(2, celery_log)
+    try:
+        burmese = start_burmese_worker(concurrency=2, log_path=tmp_path / "burmese-worker.log")
+        try:
+            adds = [t.add.delay(i, i) for i in range(200)]
+            hooks = [t.hooked.delay(i) for i in range(200)]
+            for i, r in enumerate(adds):
+                assert r.get(timeout=60) == 2 * i
+            for i, r in enumerate(hooks):
+                assert r.get(timeout=60) == i
+            all_ids = {r.id for r in adds + hooks}
+
+            # Every task has a stored result.
+            for tid in all_ids:
+                assert redis_client.exists(f"celery-task-meta-{tid}"), tid
+
+            # Each hooked task started exactly once (Celery runs before_start
+            # before storing the result, so these are all in by now).
+            for r in hooks:
+                calls = redis_client.lrange(f"testapp:hooks:{r.id}", 0, -1)
+                assert calls.count(b"before_start") == 1, (r.id, calls)
+
+            # Burmese ran what it has records for; Celery logged what it received.
+            def burmese_ids():
+                return {
+                    k.decode().removeprefix("burmese:task:")
+                    for k in redis_client.scan_iter("burmese:task:*")
+                }
+
+            received = re.compile(r"Task sampleapp\.tasks\.\w+\[([0-9a-f-]{36})\] received")
+
+            def celery_ids():
+                return received.findall(celery_log.read_text(errors="replace"))
+
+            by_burmese = burmese_ids()
+            wait_for(lambda: len(celery_ids()) >= len(all_ids - by_burmese), timeout=30)
+            by_celery = celery_ids()
+            assert len(by_celery) == len(set(by_celery)), "Celery received a task twice"
+            by_celery = set(by_celery)
+            assert by_burmese & by_celery == set(), "a task ran on both workers"
+            assert by_burmese | by_celery == all_ids
+            assert by_burmese and by_celery, "both workers should have taken work"
+        finally:
+            stop_worker(burmese)
+    finally:
+        stop_worker(celery)
+
+
+def _tree_pss(pid):
+    import psutil
+
+    root = psutil.Process(pid)
+    total = 0
+    for p in [root, *root.children(recursive=True)]:
+        try:
+            total += p.memory_full_info().pss
+        except psutil.NoSuchProcess:
+            pass
+    return total
+
+
+def _pss_with_16_in_flight(proc, redis_client):
+    sleeps = [_tasks().sleep_for.delay(3) for _ in range(16)]
+    # All 16 have left the queue (the workers hold them); give them a moment to start.
+    wait_for(lambda: redis_client.llen("celery") == 0, timeout=10)
+    time.sleep(1)
+    pss = _tree_pss(proc.pid)
+    for r in sleeps:
+        r.get(timeout=30)
+    return pss
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="PSS needs Linux")
+def test_memory_vs_celery(django_app, redis_client, tmp_path):
+    celery = _start_celery(16, tmp_path / "celery-worker.log", timeout=120)
+    try:
+        celery_pss = _pss_with_16_in_flight(celery, redis_client)
+    finally:
+        stop_worker(celery)
+
+    burmese = start_burmese_worker(
+        concurrency=16,
+        extra_args=["--processes", "2"],
+        log_path=tmp_path / "burmese-worker.log",
+        ready_timeout=120,
+    )
+    try:
+        burmese_pss = _pss_with_16_in_flight(burmese, redis_client)
+    finally:
+        stop_worker(burmese)
+
+    mib = 2**20
+    print(
+        f"\nPSS with 16 tasks in flight: celery -c 16 = {celery_pss / mib:.1f} MiB, "
+        f"burmese -c 16 --processes 2 = {burmese_pss / mib:.1f} MiB "
+        f"({burmese_pss / celery_pss:.2f}x)"
+    )
+    assert burmese_pss < 0.5 * celery_pss
+
+
+@pytest.mark.parametrize("second", ["burmese", "celery"])
+def test_restore_after_burmese_crash(django_app, redis_client, tmp_path, second):
+    t = _tasks()
+    first = start_burmese_worker(concurrency=2, log_path=tmp_path / "first.log")
+    try:
+        r = t.add.apply_async((20, 22), countdown=2)
+        wait_for(lambda: redis_client.hlen("unacked") == 1, timeout=10)
+        os.killpg(first.pid, signal.SIGKILL)  # crash while the ETA message is held
+        first.wait()
+    finally:
+        stop_worker(first)
+    assert redis_client.hlen("unacked") == 1
+    assert not redis_client.exists(f"celery-task-meta-{r.id}")
+
+    # Pretend the visibility timeout (3600s) has passed.
+    (tag,) = redis_client.zrange("unacked_index", 0, -1)
+    redis_client.zadd("unacked_index", {tag: time.time() - 3601})
+
+    if second == "burmese":
+        proc = start_burmese_worker(concurrency=2, log_path=tmp_path / "second.log")
+    else:
+        proc = _start_celery(2, tmp_path / "second.log")
+    try:
+        assert r.get(timeout=60) == 42
+    finally:
+        stop_worker(proc)

@@ -5,6 +5,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from workers import wait_for
 
+# Every baseline test runs unchanged against real Celery and against Burmese.
+pytestmark = pytest.mark.parametrize("worker_kind", ["celery", "burmese"], indirect=True)
+
 
 def _tasks():
     from sampleapp import tasks
