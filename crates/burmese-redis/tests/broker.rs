@@ -7,6 +7,7 @@ use burmese_redis::{RedisBroker, RedisConfig, brpop_keys};
 use redis::AsyncCommands;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -46,6 +47,18 @@ async fn setup() -> (
     };
     let broker = RedisBroker::connect(cfg).await.unwrap();
     (guard, broker, c)
+}
+
+/// `CLIENT KILL TYPE normal` from a fresh connection; returns the number killed.
+async fn kill_normal_clients() -> usize {
+    let mut killer = raw_conn().await;
+    redis::cmd("CLIENT")
+        .arg("KILL")
+        .arg("TYPE")
+        .arg("normal")
+        .query_async(&mut killer)
+        .await
+        .unwrap()
 }
 
 fn qs(names: &[&str]) -> Vec<String> {
@@ -274,14 +287,8 @@ async fn reconnects_after_client_kill() {
         .unwrap();
     broker.ack(&d.tag).await.unwrap();
 
-    let mut killer = raw_conn().await;
-    let _: () = redis::cmd("CLIENT")
-        .arg("KILL")
-        .arg("TYPE")
-        .arg("normal")
-        .query_async(&mut killer)
-        .await
-        .unwrap();
+    let killed = kill_normal_clients().await;
+    assert!(killed >= 2, "CLIENT KILL hit only {killed} clients");
     drop(c);
 
     // The kill also dropped `c`; push from a fresh connection.
@@ -303,4 +310,104 @@ async fn reconnects_after_client_kill() {
         }
     }
     assert_eq!(c2.hlen::<_, usize>("unacked").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn reconnects_when_killed_during_inflight_brpop() {
+    let (_g, broker, c) = setup().await;
+    let broker = Arc::new(broker);
+    let add = fixture("messages/add.json");
+    let queues = qs(&["celery"]);
+
+    let b = broker.clone();
+    let q = queues.clone();
+    let inflight = tokio::spawn(async move { b.receive(&q, Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!inflight.is_finished(), "BRPOP should still be blocked");
+
+    let killed = kill_normal_clients().await;
+    assert!(killed >= 2, "CLIENT KILL hit only {killed} clients");
+    drop(c);
+    let mut c2 = raw_conn().await;
+    let _: () = c2.lpush("celery", &add).await.unwrap();
+
+    // The in-flight receive sees the drop and its single BRPOP retry gets the message.
+    let d = tokio::time::timeout(Duration::from_secs(10), inflight)
+        .await
+        .expect("receive must not hang")
+        .unwrap()
+        .expect("drop during BRPOP is retried internally")
+        .expect("message delivered");
+    assert_eq!(d.message.id, "00000000-0000-4000-8000-000000000001");
+    broker.ack(&d.tag).await.unwrap();
+    assert_eq!(c2.hlen::<_, usize>("unacked").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn stalled_brpop_hits_deadline_then_recovers() {
+    let guard = SERIAL.lock().await;
+    let mut c = raw_conn().await;
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut c).await.unwrap();
+    let cfg = RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    };
+    let broker = RedisBroker::connect(cfg)
+        .await
+        .unwrap()
+        .with_brpop_deadline_margin(Duration::from_millis(300));
+    let queues = qs(&["celery"]);
+
+    // Stall the server like a silently dead link: the BRPOP gets no reply.
+    let _: () = redis::cmd("CLIENT")
+        .arg("PAUSE")
+        .arg(2000)
+        .arg("ALL")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let r = broker.receive(&queues, Duration::from_millis(200)).await;
+    let waited = t.elapsed();
+    assert!(r.is_err(), "deadline must surface as Err, got {r:?}");
+    assert!(
+        waited < Duration::from_millis(1500),
+        "receive waited {waited:?}; deadline did not fire"
+    );
+
+    // After the stall, the rebuilt connection consumes again.
+    tokio::time::sleep(Duration::from_millis(2100).saturating_sub(t.elapsed())).await;
+    let _: () = c
+        .lpush("celery", fixture("messages/add.json"))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match broker.receive(&queues, Duration::from_secs(1)).await {
+            Ok(Some(d)) => {
+                assert_eq!(d.message.id, "00000000-0000-4000-8000-000000000001");
+                break;
+            }
+            Ok(None) | Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            other => panic!("no message after deadline rebuild: {other:?}"),
+        }
+    }
+    drop(guard);
+}
+
+#[tokio::test]
+async fn empty_delivery_tag_is_dropped_not_recorded() {
+    let (_g, broker, mut c) = setup().await;
+    let mut v: Value = serde_json::from_str(&fixture("messages/add.json")).unwrap();
+    v["properties"]["delivery_tag"] = "".into();
+    let _: () = c.lpush("celery", v.to_string()).await.unwrap();
+    let r = broker
+        .receive(&qs(&["celery"]), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(r.is_none());
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
+    assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
 }

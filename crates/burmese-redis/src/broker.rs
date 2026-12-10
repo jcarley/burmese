@@ -19,6 +19,10 @@ use tracing::{error, warn};
 const RECORD_ATTEMPTS: usize = 3;
 /// `BRPOP 0` blocks forever, so never send less than this.
 const MIN_BRPOP_TIMEOUT: Duration = Duration::from_millis(10);
+/// Client deadline for a `BRPOP` beyond its server timeout. A reply this late means
+/// the link is silently dead (NAT/LB idle drop, failover, partition): the blocking
+/// connection is rebuilt instead of waiting for OS TCP keepalive.
+const BRPOP_DEADLINE_MARGIN: Duration = Duration::from_secs(10);
 
 pub struct RedisBroker {
     cfg: RedisConfig,
@@ -28,6 +32,10 @@ pub struct RedisBroker {
     /// client response timeout: giving up before the server does would let the
     /// server pop a message nobody reads.
     blocking: tokio::sync::Mutex<ConnectionManager>,
+    /// Used to rebuild `blocking` after a missed deadline.
+    client: redis::Client,
+    /// See [`BRPOP_DEADLINE_MARGIN`].
+    brpop_margin: Duration,
     /// kombu `_queue_cycle`: round-robin order of the consumed queues.
     cycle: std::sync::Mutex<Vec<String>>,
 }
@@ -46,8 +54,33 @@ enum Popped {
     Dropped { queue: String },
 }
 
+enum BrpopError {
+    Redis(RedisError),
+    /// No reply within timeout + margin; the blocking connection was replaced.
+    Deadline(Duration),
+}
+
+fn blocking_config() -> ConnectionManagerConfig {
+    ConnectionManagerConfig::new().set_response_timeout(None)
+}
+
 fn redis_err(e: RedisError) -> BrokerError {
     BrokerError::Message(format!("redis: {e}"))
+}
+
+fn brpop_err(e: BrpopError) -> BrokerError {
+    match e {
+        BrpopError::Redis(e) => redis_err(e),
+        BrpopError::Deadline(d) => {
+            warn!(
+                ?d,
+                "BRPOP got no reply before its deadline; blocking connection rebuilt"
+            );
+            BrokerError::Message(format!(
+                "redis: BRPOP got no reply within {d:?}; connection rebuilt"
+            ))
+        }
+    }
 }
 
 fn now_secs() -> f64 {
@@ -97,32 +130,48 @@ impl RedisBroker {
         let conn = ConnectionManager::new(client.clone())
             .await
             .map_err(redis_err)?;
-        let blocking = ConnectionManager::new_with_config(
-            client,
-            ConnectionManagerConfig::new().set_response_timeout(None),
-        )
-        .await
-        .map_err(redis_err)?;
+        let blocking = ConnectionManager::new_with_config(client.clone(), blocking_config())
+            .await
+            .map_err(redis_err)?;
         Ok(Self {
             cfg,
             conn,
             blocking: tokio::sync::Mutex::new(blocking),
+            client,
+            brpop_margin: BRPOP_DEADLINE_MARGIN,
             cycle: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Test hook: override the BRPOP deadline margin (production default 10s).
+    #[doc(hidden)]
+    pub fn with_brpop_deadline_margin(mut self, margin: Duration) -> Self {
+        self.brpop_margin = margin;
+        self
     }
 
     async fn brpop(
         &self,
         keys: &[String],
         timeout: Duration,
-    ) -> Result<Option<(String, Vec<u8>)>, RedisError> {
-        let secs = timeout.max(MIN_BRPOP_TIMEOUT).as_secs_f64();
+    ) -> Result<Option<(String, Vec<u8>)>, BrpopError> {
+        let timeout = timeout.max(MIN_BRPOP_TIMEOUT);
+        let deadline = timeout + self.brpop_margin;
         let mut conn = self.blocking.lock().await;
-        redis::cmd("BRPOP")
-            .arg(keys)
-            .arg(secs)
-            .query_async(&mut *conn)
-            .await
+        let mut cmd = redis::cmd("BRPOP");
+        cmd.arg(keys).arg(timeout.as_secs_f64());
+        let pop = cmd.query_async(&mut *conn);
+        match tokio::time::timeout(deadline, pop).await {
+            Ok(r) => r.map_err(BrpopError::Redis),
+            Err(_) => {
+                // Lazy: connecting now could stall on the same dead link; the next
+                // BRPOP connects (bounded by the connection timeout).
+                *conn =
+                    ConnectionManager::new_lazy_with_config(self.client.clone(), blocking_config())
+                        .map_err(BrpopError::Redis)?;
+                Err(BrpopError::Deadline(deadline))
+            }
+        }
     }
 
     async fn record(&self, tag: &str, value: &str) -> Result<(), RedisError> {
@@ -157,11 +206,11 @@ impl RedisBroker {
         let popped = match self.brpop(keys, timeout).await {
             Ok(p) => p,
             // The manager reconnects in the background; one retry rides over a drop.
-            Err(e) if e.is_connection_dropped() || e.is_io_error() => {
+            Err(BrpopError::Redis(e)) if e.is_connection_dropped() || e.is_io_error() => {
                 warn!(error = %e, "BRPOP connection lost; retrying once");
-                self.brpop(keys, timeout).await.map_err(redis_err)?
+                self.brpop(keys, timeout).await.map_err(brpop_err)?
             }
-            Err(e) => return Err(redis_err(e)),
+            Err(e) => return Err(brpop_err(e)),
         };
         let Some((key, raw)) = popped else {
             return Ok(None);
@@ -175,11 +224,14 @@ impl RedisBroker {
                 return Ok(Some(Popped::Dropped { queue }));
             }
         };
-        let Some(tag) = payload["properties"]["delivery_tag"].as_str() else {
+        let Some(tag) = payload["properties"]["delivery_tag"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        else {
             error!(
                 queue,
                 task_id = task_id(&payload),
-                "dropping message without properties.delivery_tag"
+                "dropping message without a non-empty properties.delivery_tag"
             );
             return Ok(Some(Popped::Dropped { queue }));
         };
@@ -204,6 +256,9 @@ impl RedisBroker {
 
 #[async_trait]
 impl Broker for RedisBroker {
+    /// Callers must back off on `Err` (no tight retry loop) and must not cancel a
+    /// `receive` mid-flight (e.g. in a `select!`): a message the server already
+    /// popped would be lost. Use a short `timeout` to stay responsive instead.
     async fn receive(
         &self,
         queues: &[String],
