@@ -1,12 +1,16 @@
 //! Redis broker and result backend implementation.
 //!
 //! The only crate allowed to name Redis keys or depend on the `redis` crate.
+mod backend;
 mod broker;
 mod keys;
 mod restore;
+mod state_store;
 
+pub use backend::RedisResultBackend;
 pub use broker::RedisBroker;
 pub use keys::brpop_keys;
+pub use state_store::RedisStateStore;
 
 use std::time::Duration;
 

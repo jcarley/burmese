@@ -1,0 +1,432 @@
+//! Integration tests for the Celery result backend and Burmese's task-state store.
+//!
+//! Needs a Redis at `BURMESE_TEST_REDIS_URL` (default `redis://localhost:6379/15`; `make up`).
+//! Every test FLUSHDBs, so tests are serialized with a global mutex. The Celery interop
+//! test also needs `BURMESE_PY` (the repo venv python with Celery 5.7; `make test-rust`).
+use burmese_core::memory::MemoryStateStore;
+use burmese_core::result::{ExceptionInfo, ResultMeta};
+use burmese_core::state::TaskState;
+use burmese_core::traits::{ResultBackend, StoreOutcome, TaskEvent, TaskEventKind, TaskStateStore};
+use burmese_redis::{RedisConfig, RedisResultBackend, RedisStateStore};
+use chrono::{TimeZone, Utc};
+use futures_util::StreamExt;
+use redis::AsyncCommands;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::{Mutex, MutexGuard};
+
+static SERIAL: Mutex<()> = Mutex::const_new(());
+
+fn redis_url() -> String {
+    std::env::var("BURMESE_TEST_REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379/15".into())
+}
+
+fn cfg() -> RedisConfig {
+    RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    }
+}
+
+fn fixture(rel: &str) -> String {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../burmese-core/tests/fixtures/celery-5.7")
+        .join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+async fn raw_conn() -> redis::aio::MultiplexedConnection {
+    redis::Client::open(redis_url())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap()
+}
+
+async fn setup() -> (MutexGuard<'static, ()>, redis::aio::MultiplexedConnection) {
+    let guard = SERIAL.lock().await;
+    let mut c = raw_conn().await;
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut c).await.unwrap();
+    (guard, c)
+}
+
+fn key(id: &str) -> String {
+    format!("celery-task-meta-{id}")
+}
+
+fn exc(ty: &str, msg: &str) -> ExceptionInfo {
+    ExceptionInfo {
+        exc_type: ty.into(),
+        exc_message: vec![json!(msg)],
+        exc_module: "builtins".into(),
+    }
+}
+
+#[tokio::test]
+async fn store_sets_ttl_and_publishes() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+
+    let client = redis::Client::open(redis_url()).unwrap();
+    let mut pubsub = client.get_async_pubsub().await.unwrap();
+    pubsub.subscribe(key("abc")).await.unwrap();
+    let mut messages = pubsub.on_message();
+
+    let meta = ResultMeta::success("abc".into(), json!(5), Utc::now());
+    assert_eq!(backend.store(&meta).await.unwrap(), StoreOutcome::Stored);
+
+    let msg = tokio::time::timeout(Duration::from_secs(2), messages.next())
+        .await
+        .expect("published in time")
+        .expect("message");
+    let payload: String = msg.get_payload().unwrap();
+    let published: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(published, meta.to_json());
+
+    let stored: String = c.get(key("abc")).await.unwrap();
+    assert_eq!(stored, payload);
+    let ttl: i64 = c.ttl(key("abc")).await.unwrap();
+    assert!((86000..=86400).contains(&ttl), "ttl {ttl}");
+
+    let got = backend.get("abc").await.unwrap().unwrap();
+    assert_eq!(got, meta);
+    assert!(backend.get("missing").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn store_without_expiry_has_no_ttl() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(RedisConfig {
+        result_expires: None,
+        ..cfg()
+    })
+    .await
+    .unwrap();
+    let meta = ResultMeta::success("noexp".into(), json!(1), Utc::now());
+    backend.store(&meta).await.unwrap();
+    let ttl: i64 = c.ttl(key("noexp")).await.unwrap();
+    assert_eq!(ttl, -1);
+}
+
+#[tokio::test]
+async fn success_not_overwritten() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let ok = ResultMeta::success("a".into(), json!(5), Utc::now());
+    assert_eq!(backend.store(&ok).await.unwrap(), StoreOutcome::Stored);
+    let before: String = c.get(key("a")).await.unwrap();
+
+    let rev = ResultMeta::revoked("a".into(), Utc::now());
+    assert_eq!(
+        backend.store(&rev).await.unwrap(),
+        StoreOutcome::SkippedAlreadySucceeded
+    );
+    let after: String = c.get(key("a")).await.unwrap();
+    assert_eq!(before, after);
+
+    // A non-success result may be overwritten.
+    let retry = ResultMeta::retry("b".into(), exc("ValueError", "x"), None);
+    backend.store(&retry).await.unwrap();
+    let ok_b = ResultMeta::success("b".into(), json!(1), Utc::now());
+    assert_eq!(backend.store(&ok_b).await.unwrap(), StoreOutcome::Stored);
+    assert_eq!(
+        backend.get("b").await.unwrap().unwrap().status,
+        TaskState::Success
+    );
+}
+
+#[tokio::test]
+async fn stored_json_matches_fixture_shape() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let fx: Value = serde_json::from_str(&fixture("results/add.json")).unwrap();
+    let meta = ResultMeta::from_json(&fx).unwrap();
+    backend.store(&meta).await.unwrap();
+
+    let raw: String = c.get(key(&meta.task_id)).await.unwrap();
+    let stored: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(ResultMeta::from_json(&stored).unwrap(), meta);
+    let keys = |v: &Value| {
+        v.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&stored), keys(&fx));
+}
+
+const ASYNC_RESULT: &str = r#"
+import sys, django
+django.setup()
+from proj.celery import app
+from celery.result import AsyncResult
+r = AsyncResult(sys.argv[1], app=app)
+try:
+    print("OK", r.get(timeout=5))
+except Exception as e:
+    print("RAISED", type(e).__name__, e)
+"#;
+
+async fn celery_get(py: &str, id: &str) -> String {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testapps/django_app");
+    let out = tokio::process::Command::new(py)
+        .arg("-c")
+        .arg(ASYNC_RESULT)
+        .arg(id)
+        .current_dir(dir)
+        .env("DJANGO_SETTINGS_MODULE", "proj.settings")
+        .env("BURMESE_TEST_REDIS_URL", redis_url())
+        .output()
+        .await
+        .expect("run BURMESE_PY");
+    assert!(
+        out.status.success(),
+        "celery helper failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn celery_asyncresult_reads_burmese_result() {
+    let Ok(py) = std::env::var("BURMESE_PY") else {
+        eprintln!("skipping celery_asyncresult_reads_burmese_result: BURMESE_PY is not set");
+        return;
+    };
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+
+    let ok = ResultMeta::success(
+        "11111111-0000-4000-8000-000000000001".into(),
+        json!(5),
+        Utc::now(),
+    );
+    backend.store(&ok).await.unwrap();
+    assert_eq!(celery_get(&py, &ok.task_id).await, "OK 5");
+
+    let fail = ResultMeta::failure(
+        "11111111-0000-4000-8000-000000000002".into(),
+        exc("ValueError", "kaboom"),
+        Some("Traceback...".into()),
+        Utc::now(),
+    );
+    backend.store(&fail).await.unwrap();
+    assert_eq!(
+        celery_get(&py, &fail.task_id).await,
+        "RAISED ValueError kaboom"
+    );
+}
+
+// ---- task-state store ----
+
+fn ev(id: &str, kind: TaskEventKind) -> TaskEvent {
+    TaskEvent {
+        task_id: id.into(),
+        kind,
+        at: Utc::now(),
+        name: Some("t.add".into()),
+        queue: Some("celery".into()),
+        worker: Some("w1".into()),
+        args_repr: Some("(2, 3)".into()),
+        kwargs_repr: Some("{}".into()),
+        retries: Some(0),
+        result_repr: None,
+        exception: None,
+        traceback: None,
+    }
+}
+
+#[tokio::test]
+async fn state_store_roundtrip_and_ttl() {
+    let (_g, mut c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    assert!(s.get("a").await.unwrap().is_none());
+
+    let at = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+    s.record(&TaskEvent {
+        at,
+        ..ev("a", TaskEventKind::Received)
+    })
+    .await
+    .unwrap();
+    s.record(&ev("a", TaskEventKind::Started)).await.unwrap();
+    s.record(&TaskEvent {
+        result_repr: Some("5".into()),
+        ..ev("a", TaskEventKind::Succeeded)
+    })
+    .await
+    .unwrap();
+    let r = s.get("a").await.unwrap().unwrap();
+    assert_eq!(r.task_id, "a");
+    assert_eq!(r.state, TaskState::Success);
+    assert_eq!(r.received_at, Some(at));
+    assert!(r.started_at.is_some() && r.finished_at.is_some());
+    assert_eq!(r.result_repr.as_deref(), Some("5"));
+    assert_eq!(r.name.as_deref(), Some("t.add"));
+    assert_eq!(r.args_repr.as_deref(), Some("(2, 3)"));
+
+    let ttl: i64 = c.ttl("burmese:task:a").await.unwrap();
+    let week = 7 * 24 * 3600;
+    assert!((week - 100..=week).contains(&ttl), "ttl {ttl}");
+    let score: Option<f64> = c.zscore("burmese:tasks", "a").await.unwrap();
+    assert!(score.is_some());
+
+    // Failure keeps the exception as structured data.
+    let e = exc("ValueError", "kaboom");
+    s.record(&TaskEvent {
+        exception: Some(e.clone()),
+        traceback: Some("tb".into()),
+        ..ev("b", TaskEventKind::Failed)
+    })
+    .await
+    .unwrap();
+    let r = s.get("b").await.unwrap().unwrap();
+    assert_eq!(r.state, TaskState::Failure);
+    assert_eq!(r.exception, Some(e));
+    assert_eq!(r.traceback.as_deref(), Some("tb"));
+}
+
+#[tokio::test]
+async fn state_store_trims_old_index_entries() {
+    let (_g, mut c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    let _: () = c.zadd("burmese:tasks", "ancient", 1000.0).await.unwrap();
+    s.record(&ev("fresh", TaskEventKind::Received))
+        .await
+        .unwrap();
+    let members: Vec<String> = c.zrange("burmese:tasks", 0, -1).await.unwrap();
+    assert_eq!(members, vec!["fresh".to_string()]);
+}
+
+#[tokio::test]
+async fn state_store_merges_lifecycle() {
+    let (_g, _c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    for k in [
+        TaskEventKind::Received,
+        TaskEventKind::Started,
+        TaskEventKind::Succeeded,
+    ] {
+        s.record(&ev("a", k)).await.unwrap();
+    }
+    let r = s.get("a").await.unwrap().unwrap();
+    assert_eq!(r.state, TaskState::Success);
+    assert!(r.received_at.is_some() && r.started_at.is_some() && r.finished_at.is_some());
+    assert_eq!(r.worker.as_deref(), Some("w1"));
+}
+
+#[tokio::test]
+async fn state_store_retry_then_received() {
+    let (_g, _c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
+    s.record(&ev("a", TaskEventKind::Retried)).await.unwrap();
+    s.record(&ev("a", TaskEventKind::Received)).await.unwrap();
+    let r = s.get("a").await.unwrap().unwrap();
+    assert_eq!(r.state, TaskState::Received);
+    assert_eq!(r.retries, 1);
+}
+
+/// The Redis Lua merge must equal `MemoryStateStore` for the same event sequences.
+#[tokio::test]
+async fn state_store_matches_memory_store() {
+    use TaskEventKind::*;
+    let (_g, _c) = setup().await;
+    let redis_store = RedisStateStore::connect(cfg()).await.unwrap();
+    let mem = MemoryStateStore::new();
+
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let at = |n: i64| t0 + chrono::Duration::seconds(n);
+    let full = |id: &str, kind, n| TaskEvent {
+        at: at(n),
+        ..ev(id, kind)
+    };
+    let sparse = |id: &str, kind, n| TaskEvent {
+        name: None,
+        queue: None,
+        worker: None,
+        args_repr: None,
+        kwargs_repr: None,
+        retries: None,
+        at: at(n),
+        ..ev(id, kind)
+    };
+    let failed = |id: &str, n| TaskEvent {
+        exception: Some(exc("ValueError", "boom")),
+        traceback: Some("tb".into()),
+        ..full(id, Failed, n)
+    };
+    let seqs: Vec<(&str, Vec<TaskEvent>)> = vec![
+        (
+            "full",
+            vec![
+                full("full", Received, 1),
+                full("full", Started, 2),
+                TaskEvent {
+                    result_repr: Some("5".into()),
+                    ..full("full", Succeeded, 3)
+                },
+            ],
+        ),
+        (
+            "retry",
+            vec![
+                full("retry", Received, 1),
+                full("retry", Started, 2),
+                TaskEvent {
+                    exception: Some(exc("E", "r")),
+                    traceback: Some("t".into()),
+                    ..full("retry", Retried, 3)
+                },
+                full("retry", Received, 4),
+                TaskEvent {
+                    retries: Some(1),
+                    ..sparse("retry", Started, 5)
+                },
+                failed("retry", 6),
+            ],
+        ),
+        (
+            "sparse",
+            vec![
+                full("sparse", Received, 1),
+                sparse("sparse", Received, 2),
+                sparse("sparse", Started, 3),
+                sparse("sparse", Revoked, 4),
+            ],
+        ),
+        ("lonely_fail", vec![failed("lonely_fail", 1)]),
+        (
+            "retries_max",
+            vec![
+                TaskEvent {
+                    retries: Some(3),
+                    ..full("retries_max", Received, 1)
+                },
+                TaskEvent {
+                    retries: Some(1),
+                    ..full("retries_max", Received, 2)
+                },
+                sparse("retries_max", Retried, 9),
+            ],
+        ),
+    ];
+    for (id, events) in &seqs {
+        for e in events {
+            redis_store.record(e).await.unwrap();
+            mem.record(e).await.unwrap();
+            let (r, m) = (
+                redis_store.get(id).await.unwrap().unwrap(),
+                mem.get(id).await.unwrap().unwrap(),
+            );
+            assert_eq!(
+                format!("{r:?}"),
+                format!("{m:?}"),
+                "{id} after {:?}",
+                e.kind
+            );
+        }
+    }
+}
