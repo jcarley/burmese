@@ -38,9 +38,21 @@ pyo3::create_exception!(
 const TYPE_KEY: &str = "__type__";
 const VALUE_KEY: &str = "__value__";
 
-/// Nesting deeper than this is refused rather than recursing forever on a
-/// self-referencing container (Python's `json` raises on those too).
-const MAX_DEPTH: usize = 512;
+/// Maximum nesting of JSON arrays/objects that `dumps` produces. It equals
+/// what `serde_json` (so `loads` and the Rust side) parses back, so anything
+/// `dumps` accepts is readable. It also stops recursion on a self-referencing
+/// container (Python's `json` raises on those too).
+pub const MAX_DEPTH: usize = 127;
+
+/// The depth of a container nested one level below `depth`.
+fn nest(depth: usize) -> PyResult<usize> {
+    if depth >= MAX_DEPTH {
+        return Err(EncodeError::new_err(format!(
+            "Object is nested deeper than {MAX_DEPTH} levels (or contains a circular reference)"
+        )));
+    }
+    Ok(depth + 1)
+}
 
 static DATETIME: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static DATE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
@@ -92,12 +104,8 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     to_value(obj, 0)
 }
 
+/// `depth` is the number of JSON containers enclosing `obj`.
 fn to_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
-    if depth > MAX_DEPTH {
-        return Err(EncodeError::new_err(
-            "Object is nested too deeply (or contains a circular reference)",
-        ));
-    }
     let py = obj.py();
     if obj.is_none() {
         return Ok(Value::Null);
@@ -131,6 +139,7 @@ fn to_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
             .map_err(|e| EncodeError::new_err(format!("String is not valid UTF-8: {e}")));
     }
     if let Ok(d) = obj.cast::<PyDict>() {
+        let depth = nest(depth)?;
         let mut map = Map::with_capacity(d.len());
         for (k, v) in d.iter() {
             let Ok(key) = k.cast::<PyString>() else {
@@ -142,47 +151,56 @@ fn to_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<Value> {
             let key = key
                 .to_str()
                 .map_err(|e| EncodeError::new_err(format!("Key is not valid UTF-8: {e}")))?;
-            map.insert(key.to_owned(), to_value(&v, depth + 1)?);
+            map.insert(key.to_owned(), to_value(&v, depth)?);
         }
         return Ok(Value::Object(map));
     }
     if let Ok(l) = obj.cast::<PyList>() {
+        let depth = nest(depth)?;
         return l
             .iter()
-            .map(|v| to_value(&v, depth + 1))
+            .map(|v| to_value(&v, depth))
             .collect::<PyResult<_>>()
             .map(Value::Array);
     }
     if let Ok(t) = obj.cast::<PyTuple>() {
+        let depth = nest(depth)?;
         return t
             .iter()
-            .map(|v| to_value(&v, depth + 1))
+            .map(|v| to_value(&v, depth))
             .collect::<PyResult<_>>()
             .map(Value::Array);
     }
+    // Special types become one JSON object (two levels for uuid's `{"hex": ..}`).
     // datetime before date: `datetime` is a subclass of `date`.
     if obj.is_instance(datetime_type(py)?)? {
+        nest(depth)?;
         return Ok(special("datetime", isoformat(obj)?));
     }
     if obj.is_instance(date_type(py)?)? {
+        nest(depth)?;
         return Ok(special("date", isoformat(obj)?));
     }
     if obj.is_instance(time_type(py)?)? {
+        nest(depth)?;
         return Ok(special("time", isoformat(obj)?));
     }
     if obj.is_instance(decimal_type(py)?)? {
+        nest(depth)?;
         return Ok(special(
             "decimal",
             Value::String(obj.str()?.to_str()?.to_owned()),
         ));
     }
     if obj.is_instance(uuid_type(py)?)? {
+        nest(nest(depth)?)?;
         let hex: String = obj.getattr("hex")?.extract()?;
         let mut m = Map::with_capacity(1);
         m.insert("hex".to_owned(), Value::String(hex));
         return Ok(special("uuid", Value::Object(m)));
     }
     if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+        nest(depth)?;
         let raw: Vec<u8> = obj.extract()?;
         return Ok(match String::from_utf8(raw) {
             Ok(s) => special("bytes", Value::String(s)),

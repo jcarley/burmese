@@ -88,9 +88,14 @@ def test_failure_shape(django_app):
 
 
 def test_retry_publishes_and_reports(django_app, redis_client):
-    o = run("sampleapp.tasks.retry_then_succeed", [], retries=0)
+    tid = str(uuid.uuid4())
+    o = run("sampleapp.tasks.retry_then_succeed", [], retries=0, task_id=tid)
     assert o["state"] == "RETRY"
     assert redis_client.llen("celery") == 1  # Celery republished the retry
+    headers = json.loads(redis_client.lindex("celery", 0))["headers"]
+    assert headers["id"] == tid and headers["retries"] == 1
+    assert headers["task"] == "sampleapp.tasks.retry_then_succeed"
+    assert headers["root_id"] == tid and headers["eta"] is not None
     assert o["exception"]["exc_module"] == "celery.exceptions"
     assert o["exception"]["exc_type"] == "Retry"
     assert "Retry in 1s" in o["traceback"]
@@ -120,6 +125,47 @@ def test_hooks(django_app, redis_client):
     o = run("sampleapp.tasks.hooked", [], task_id=tid)  # missing arg -> TypeError
     assert o["state"] == "FAILURE" and o["exception"]["exc_type"] == "TypeError"
     assert _hooks(redis_client, tid) == ["before_start", "on_failure", "after_return"]
+
+
+@functools.cache
+def extra_tasks():
+    from sampleapp.tasks import HookedTask
+
+    class RaisingHooks(HookedTask):
+        def on_success(self, retval, task_id, args, kwargs):
+            super().on_success(retval, task_id, args, kwargs)
+            raise RuntimeError("on_success broke")
+
+        def after_return(self, *args):
+            super().after_return(*args)
+            raise RuntimeError("after_return broke")
+
+    a = app()
+
+    @a.task(base=RaisingHooks, name="tests.raising_hooks")
+    def raising_hooks(x):
+        return x
+
+    @a.task(base=HookedTask, bind=True, name="tests.hooked_retry", max_retries=3)
+    def hooked_retry(self):
+        raise self.retry(countdown=60)
+
+
+def test_hook_errors_are_logged_not_fatal(django_app, redis_client, caplog):
+    extra_tasks()
+    tid = str(uuid.uuid4())
+    o = run("tests.raising_hooks", [3], task_id=tid)
+    assert o["state"] == "SUCCESS" and o["result"] == 3 and o["exception"] is None
+    assert _hooks(redis_client, tid) == ["before_start", "on_success", "after_return"]
+    assert "on_success broke" in caplog.text and "after_return broke" in caplog.text
+
+
+def test_retry_hooks(django_app, redis_client):
+    extra_tasks()
+    tid = str(uuid.uuid4())
+    o = run("tests.hooked_retry", [], task_id=tid)
+    assert o["state"] == "RETRY"
+    assert _hooks(redis_client, tid) == ["before_start", "on_retry", "after_return"]
 
 
 def test_unencodable_result(django_app):
@@ -188,6 +234,27 @@ def test_plain_json_values():
     assert out == [1, 2]
     assert type(_native.loads(b"true")) is bool
     assert list(_native.loads(_native.dumps({"z": 1, "a": 2}))) == ["z", "a"]
+
+
+def nested(n, leaf=0):
+    v = leaf
+    for _ in range(n):
+        v = [v]
+    return v
+
+
+def test_dumps_depth_matches_loads():
+    # Whatever dumps accepts, loads (and the Rust side) can parse back.
+    assert _native.loads(_native.dumps(nested(127))) == nested(127)
+    assert _native.loads(_native.dumps(nested(125, UUID(int=1)))) == nested(125, UUID(int=1))
+    assert _native.loads(_native.dumps(nested(126, Decimal(1)))) == nested(126, Decimal(1))
+    for too_deep in (nested(128), nested(126, UUID(int=1)), nested(127, Decimal(1))):
+        with pytest.raises(_native.EncodeError):
+            _native.dumps(too_deep)
+    circular = []
+    circular.append(circular)
+    with pytest.raises(_native.EncodeError):
+        _native.dumps(circular)
 
 
 @pytest.mark.parametrize("bad", [{1, 2}, object(), {1: "x"}, 2**70, float("nan")])
