@@ -30,7 +30,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
@@ -42,6 +42,10 @@ use tokio_util::sync::CancellationToken;
 const EXIT_STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Lines of child stderr kept for start-up error messages.
 const TAIL_LINES: usize = 40;
+/// Longest piece of child output forwarded as one log line.
+const MAX_LINE: usize = 64 * 1024;
+/// Appended to a piece of a line longer than [`MAX_LINE`]; the rest follows.
+const SPLIT_MARKER: &str = " [line continues]";
 
 /// One task execution request (the Task 10 job shape).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1098,11 +1102,21 @@ async fn forward_lines(
     let mut line = Vec::new();
     loop {
         line.clear();
-        match r.read_until(b'\n', &mut line).await {
+        // Bounded: a task printing megabytes without a newline must not grow
+        // this buffer without limit. Longer lines are forwarded in pieces.
+        match (&mut r)
+            .take(MAX_LINE as u64)
+            .read_until(b'\n', &mut line)
+            .await
+        {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+        let split = line.len() >= MAX_LINE && !line.ends_with(b"\n");
+        let mut text = String::from_utf8_lossy(&line).trim_end().to_owned();
+        if split {
+            text.push_str(SPLIT_MARKER);
+        }
         tracing::warn!(target: "burmese::child", "{label} {stream}: {text}");
         if let Some(tail) = &tail {
             tail.push(text);
@@ -1412,6 +1426,33 @@ mod tests {
                 exc_module: "billiard.exceptions".into(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn child_output_lines_are_capped() {
+        // A task printing 200 KiB without a newline must not grow the buffer
+        // without bound: it is forwarded in pieces of at most MAX_LINE bytes.
+        let mut input = vec![b'x'; 200 * 1024];
+        input.extend_from_slice(b"\nshort\n");
+        let tail = Tail::default();
+        forward_lines(&input[..], "w".into(), "stdout", Some(tail.clone())).await;
+        let lines = tail.collect(None).await;
+        let lines: Vec<&str> = lines.split('\n').collect();
+        assert_eq!(
+            lines.len(),
+            5,
+            "4 pieces of the long line, then the short one"
+        );
+        for piece in &lines[..3] {
+            assert!(piece.starts_with(&"x".repeat(MAX_LINE)), "{}", piece.len());
+            assert!(
+                piece.ends_with(SPLIT_MARKER),
+                "{}",
+                &piece[piece.len() - 40..]
+            );
+        }
+        assert_eq!(lines[3], "x".repeat(200 * 1024 - 3 * MAX_LINE));
+        assert_eq!(lines[4], "short");
     }
 
     #[test]
