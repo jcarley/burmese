@@ -484,3 +484,39 @@ def test_redis_timeouts_mapped_from_celery_config():
     cfg = _config()
     assert cfg["socket_timeout"] is None and cfg["socket_connect_timeout"] is None
     assert cfg["result_socket_timeout"] == 120.0  # Celery's default
+
+
+def _burmese_project(tmp_path, monkeypatch):
+    pkg = tmp_path / "bproj"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("from .celery import app\n")
+    (pkg / "celery.py").write_text(
+        "from burmese import Celery, Queue\n"
+        "app = Celery('bproj', broker='redis://localhost:6379/0', set_as_current=False)\n"
+        "app.conf.task_queues = [Queue('a'), 'b', Queue('a')]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for mod in ("bproj", "bproj.celery"):
+        sys.modules.pop(mod, None)
+
+
+def test_find_app_burmese_forms(tmp_path, monkeypatch):
+    import burmese
+    from burmese._app import find_app
+
+    _burmese_project(tmp_path, monkeypatch)
+    apps = {spec: find_app(spec) for spec in ("bproj", "bproj.celery", "bproj.celery:app")}
+    assert all(isinstance(a, burmese.Celery) for a in apps.values())
+    assert len({id(a) for a in apps.values()}) == 1
+
+
+def test_worker_config_burmese_app_queues(tmp_path, monkeypatch):
+    from burmese._app import find_app
+    from burmese._compat import for_app
+
+    _burmese_project(tmp_path, monkeypatch)
+    app = find_app("bproj")
+    args = cli.build_parser().parse_args(["-A", "bproj", "worker"])
+    cfg = cli.worker_config(args, app.conf, for_app(app).queues(app))
+    assert cfg["queues"] == ["a", "b"]
+    assert for_app(app).signals_hooked(app) == []

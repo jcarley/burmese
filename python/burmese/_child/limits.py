@@ -19,7 +19,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from celery.exceptions import SoftTimeLimitExceeded
+from burmese.exceptions import SoftTimeLimitExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -32,26 +32,28 @@ def _warn(seconds: float, task_name: str, task_id: str) -> None:
 
 
 @contextmanager
-def soft_limit(seconds: float | None, task_name: str, task_id: str) -> Iterator[None]:
-    """Raise ``SoftTimeLimitExceeded`` in this thread after ``seconds``."""
+def soft_limit(
+    seconds: float | None, task_name: str, task_id: str, exc: type = SoftTimeLimitExceeded
+) -> Iterator[None]:
+    """Raise ``exc`` (the app's ``SoftTimeLimitExceeded``) in this thread after ``seconds``."""
     if not seconds:
         yield
     elif threading.current_thread() is threading.main_thread():
-        with _alarm(seconds, task_name, task_id):
+        with _alarm(seconds, task_name, task_id, exc):
             yield
     else:
-        with _async_exc(seconds, task_name, task_id):
+        with _async_exc(seconds, task_name, task_id, exc):
             yield
 
 
 @contextmanager
-def _alarm(seconds: float, task_name: str, task_id: str) -> Iterator[None]:
+def _alarm(seconds: float, task_name: str, task_id: str, exc: type) -> Iterator[None]:
     armed = True
 
     def on_alarm(signum, frame):
         if armed:  # a late alarm after the job ended is dropped
             _warn(seconds, task_name, task_id)
-            raise SoftTimeLimitExceeded()
+            raise exc()
 
     previous = signal.signal(signal.SIGALRM, on_alarm)
     signal.setitimer(signal.ITIMER_REAL, seconds)
@@ -64,7 +66,7 @@ def _alarm(seconds: float, task_name: str, task_id: str) -> Iterator[None]:
 
 
 @contextmanager
-def _async_exc(seconds: float, task_name: str, task_id: str) -> Iterator[None]:
+def _async_exc(seconds: float, task_name: str, task_id: str, exc: type) -> Iterator[None]:
     ident = threading.get_ident()
     lock = threading.Lock()
     done = False
@@ -74,7 +76,7 @@ def _async_exc(seconds: float, task_name: str, task_id: str) -> Iterator[None]:
             if done:
                 return
             _warn(seconds, task_name, task_id)
-            _set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(SoftTimeLimitExceeded))
+            _set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(exc))
 
     timer = threading.Timer(seconds, fire)
     timer.daemon = True

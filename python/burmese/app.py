@@ -65,6 +65,15 @@ class _SharedTask:
         return f"<@task: {self.name} (shared)>"
 
 
+class TaskRegistry(dict):
+    """The task registry: a missing name raises ``NotRegistered``, as Celery's."""
+
+    def __missing__(self, key: str) -> Task:
+        from burmese.exceptions import NotRegistered
+
+        raise NotRegistered(key)
+
+
 class _Loader:
     def __init__(self, app: Celery):
         self.app = app
@@ -98,7 +107,7 @@ class Celery:
         self.conf = Settings(preconf)
         self.finalized = False
         self.loader = _Loader(self)
-        self._tasks: dict[str, Task] = {}
+        self._tasks: TaskRegistry = TaskRegistry()
         self._unbound: list[Task] = []
         self._autodiscover: list[tuple[Any, str]] = []
         self._finalize_lock = threading.RLock()

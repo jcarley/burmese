@@ -1,6 +1,6 @@
 """The ``burmese`` command line (``burmese -A APP worker ...``).
 
-This process loads the Celery app only to read its configuration, then
+This process loads the app (Burmese's or Celery's) only to read its configuration, then
 re-execs into ``burmese._supervise`` (the Rust supervisor, without the app).
 Tasks run in worker processes forked from a zygote that the supervisor starts.
 """
@@ -223,7 +223,7 @@ def _unsupported_settings(app: Any) -> list[str]:
 
     Silently ignoring these would change delivery or shutdown without a word.
     """
-    from celery import signals
+    from burmese._compat import for_app
 
     found = []
     user_tasks = {n: t for n, t in app.tasks.items() if not n.startswith("celery.")}
@@ -236,10 +236,17 @@ def _unsupported_settings(app: Any) -> list[str]:
         value = app.conf.get(key, off)
         if value != off:
             found.append(f"{key} = {value}")
-    hooked = [s for s in UNSUPPORTED_SIGNALS if _app_receivers(getattr(signals, s))]
+    hooked = for_app(app).signals_hooked(app)
     if hooked:
         found.append(f"receivers of signals Burmese doesn't send: {', '.join(hooked)}")
     return found
+
+
+def celery_signals_hooked(app: Any) -> list[str]:
+    """The Celery signals Burmese never sends that have app receivers."""
+    from celery import signals
+
+    return [s for s in UNSUPPORTED_SIGNALS if _app_receivers(getattr(signals, s))]
 
 
 def _app_receivers(signal: Any) -> list[Any]:
@@ -346,7 +353,9 @@ def run_worker(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     try:
-        config = json.dumps(worker_config(args, conf, app.amqp.queues)).encode()
+        from burmese._compat import for_app
+
+        config = json.dumps(worker_config(args, conf, for_app(app).queues(app))).encode()
     except (TypeError, ValueError) as e:
         print(f"error: invalid configuration: {e}", file=sys.stderr)
         return 1
