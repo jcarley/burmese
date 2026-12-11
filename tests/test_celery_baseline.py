@@ -183,5 +183,6 @@ def test_rate_limit_spaces_runs(django_app, celery_worker):
     t = _tasks()
     results = [t.rate_limited.delay() for _ in range(3)]
     times = sorted(r.get(timeout=20) for r in results)
-    gaps = [b - a for a, b in zip(times, times[1:])]
-    assert all(g >= 0.8 for g in gaps), gaps
+    # Celery 5.3's bucket lets a burst of 2 through, 5.7's doesn't: check only
+    # that the runs were spread out (consumer.rs tests pin Burmese's spacing).
+    assert times[-1] - times[0] >= 0.8, times

@@ -569,7 +569,7 @@ impl Slot for PoolSlot {
     async fn run(mut self: Box<Self>, job: Job) -> Outcome {
         let inner = self.inner.clone();
         let mut frame = Some(Outbound::Run { job: &job }.encode());
-        let rx = loop {
+        let (mut rx, conn_id) = loop {
             let notified = inner.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -593,11 +593,9 @@ impl Slot for PoolSlot {
                     // A closed writer means the socket is closing: the EOF
                     // handler fails this job with WorkerLostError.
                     let _ = conn.tx.send(frame.take().expect("sent once"));
-                    if let (Some(hard), Some(conn_id)) = (job.time_limit, self.conn) {
-                        inner.arm_hard_limit(conn_id, &job, hard);
-                    }
-                    self.conn = None; // the reservation now belongs to the in-flight job
-                    break rx;
+                    // The reservation now belongs to the in-flight job.
+                    let conn_id = self.conn.take().expect("bound above");
+                    break (rx, conn_id);
                 }
                 // The reserved worker died or is draining: move to another one.
                 self.release(&mut st);
@@ -608,9 +606,19 @@ impl Slot for PoolSlot {
             }
             notified.await;
         };
-        rx.await
-            .unwrap_or_else(|_| Outcome::worker_lost(job.id.clone(), ExitStatus::Unknown))
+        if let Some(hard) = job.time_limit {
+            let limit = Duration::try_from_secs_f64(hard).unwrap_or(Duration::ZERO);
+            match tokio::time::timeout(limit, &mut rx).await {
+                Ok(r) => return r.unwrap_or_else(|_| lost(&job)),
+                Err(_) => inner.hard_limit_exceeded(conn_id, &job, hard),
+            }
+        }
+        rx.await.unwrap_or_else(|_| lost(&job))
     }
+}
+
+fn lost(job: &Job) -> Outcome {
+    Outcome::worker_lost(job.id.clone(), ExitStatus::Unknown)
 }
 
 impl Inner {
@@ -647,30 +655,25 @@ impl Inner {
         Some(*id)
     }
 
-    /// Kills the process on `conn_id` if `job` is still running on it after
-    /// `hard` seconds; its EOF handler then fails it with `TimeLimitExceeded`.
-    fn arm_hard_limit(self: &Arc<Self>, conn_id: u64, job: &Job, hard: f64) {
-        let this = self.clone();
-        let (id, task) = (job.id.clone(), job.task.clone());
-        let limit = Duration::try_from_secs_f64(hard).unwrap_or(Duration::ZERO);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = this.cancel.cancelled() => return,
-                _ = tokio::time::sleep(limit) => {}
-            }
-            let mut st = this.lock();
-            let Some(conn) = st.conns.get_mut(&conn_id) else {
-                return; // the process is gone already
-            };
-            if !conn.in_flight.contains_key(&id) {
-                return; // done in time
-            }
-            conn.timed_out.insert(id.clone(), hard);
-            let pid = conn.pid;
-            drop(st);
-            tracing::error!("Hard time limit ({hard}s) exceeded for {task}[{id}]");
-            send_kill(pid);
-        });
+    /// `job` outlived its hard limit: kill its process. Its EOF handler then
+    /// fails it with `TimeLimitExceeded` (and its siblings with `WorkerLostError`).
+    fn hard_limit_exceeded(&self, conn_id: u64, job: &Job, hard: f64) {
+        let mut st = self.lock();
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return; // the process is gone already; its EOF handler resolves the job
+        };
+        if !conn.in_flight.contains_key(&job.id) {
+            return; // it finished as the limit hit: its outcome is on the way
+        }
+        conn.timed_out.insert(job.id.clone(), hard);
+        let pid = conn.pid;
+        drop(st);
+        tracing::error!(
+            "Hard time limit ({hard}s) exceeded for {}[{}]",
+            job.task,
+            job.id
+        );
+        send_kill(pid);
     }
 
     /// After cancellation no EOF handler runs: resolve every job still in flight.

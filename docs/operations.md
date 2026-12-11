@@ -53,7 +53,7 @@ Ctrl-\\) is handled once, by the supervisor.
 | `worker_max_tasks_per_child`, `worker_max_memory_per_child` | A worker over either is drained (finishes its tasks) and re-forked. |
 | `worker_hijack_root_logger`, `worker_log_format`, `worker_task_log_format` | Task logging at `-l` level, below. |
 | `result_expires` | TTL of stored results, and of Burmese's own task records (`burmese:task:<id>`, kept in the broker's Redis; 1 day when results never expire). Records keep the last 8 KB of a traceback. |
-| `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout` (5.5+: `acks_on_failure`, `acks_on_timeout`), `ignore_result`, `store_errors_even_if_ignored`, `track_started` (config, `task_annotations` or `@app.task(...)`) | As Celery 5.7's worker. `acks_late` acks after the result is stored; a lost worker requeues the message only with `reject_on_worker_lost`, a hard time limit only when `acks_on_timeout` is off. `track_started` stores STARTED with `{pid, hostname}`. |
+| `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout` (5.5+: `acks_on_failure`, `acks_on_timeout`), `ignore_result`, `store_errors_even_if_ignored`, `track_started` (config, `task_annotations` or `@app.task(...)`) | As Celery 5.7's worker. `acks_late` acks after the result is stored; a lost worker requeues the message only with `reject_on_worker_lost`, a hard time limit only when `acks_on_timeout` is off (its `TimeLimitExceeded` is stored first, as Celery does). A running `acks_late` task stays unacked: one that runs longer than `visibility_timeout` (default 1 h) is restored by the visibility sweep and runs twice; raise the timeout above your longest task. `track_started` stores STARTED with `{pid, hostname}`. |
 | `time_limit`, `soft_time_limit`, `timelimit` message header | See [Time limits](#time-limits). The header wins over the task's option. |
 | `rate_limit`, `worker_disable_rate_limits` | Per task, per worker: kombu's token bucket (capacity 1). See [Delivery semantics](#delivery-semantics-worth-knowing). |
 | `worker_prefetch_multiplier`, `worker_disable_prefetch` | Accepted, no effect: Burmese never prefetches. See [Delivery semantics](#delivery-semantics-worth-knowing). |
@@ -113,7 +113,9 @@ container more memory, run fewer `--processes`, or set
 - **Rate-limited messages are held in memory, unacked,** like ETA messages,
   until their task's bucket has a token. At most `concurrency` of them are
   held at once; while that many are, the worker receives nothing more, so the
-  rest wait in Redis (other workers can take them).
+  rest wait in Redis (other workers can take them). A held message's `expires`
+  still applies. As with ETAs, a message held longer than `visibility_timeout`
+  runs twice: keep `concurrency / rate` (the longest wait) under it, or raise it.
 - **`Reject` and `Ignore` raised by a task.** `Ignore` acks and stores
   nothing. `Reject(requeue=True)` puts an `acks_late` task's message at the
   back of its queue (kombu's `reject(requeue=True)`); for an early-acked task

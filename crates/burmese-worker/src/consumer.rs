@@ -278,8 +278,10 @@ impl Inner {
                                 self.record(*received).await;
                                 seq += 1;
                                 limited += 1;
+                                let expires =
+                                    d.message.expires.map(|e| to_instant(e, Utc::now(), now));
                                 let h = Held {
-                                    expires: None,
+                                    expires,
                                     delivery: d,
                                     rate_limited: true,
                                 };
@@ -329,6 +331,8 @@ impl Inner {
                     );
                     // Don't abort them: a cancelled run loses its outcome. Whoever
                     // kills the pool next resolves them; drain_detached awaits them.
+                    // That kill is a cold shutdown for them: acks_late ones are restored.
+                    self.cold.store(true, Ordering::SeqCst);
                     let mut detached = self.detached();
                     let mut previous = std::mem::replace(&mut *detached, jobs);
                     previous.detach_all();
@@ -482,6 +486,10 @@ impl Inner {
                     .as_ref()
                     .map_or("", |e| e.exc_type.as_str());
                 tracing::warn!("task {}[{}] requeued ({exc})", msg.task, msg.id);
+                if exc == "TimeLimitExceeded" {
+                    // Celery's on_timeout stores the failure before requeueing.
+                    this.finish(&msg, envelope, outcome, &opts).await;
+                }
                 this.requeue(&tag).await;
                 return;
             }
@@ -1328,6 +1336,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn requeued_hard_timeout_still_stores_the_failure() {
+        // Celery 5.7's Request.on_timeout: mark_as_failure, then reject(requeue).
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("h", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, Box::new(|job| failed(job, "TimeLimitExceeded")));
+        exec.gate = Some(gate.clone());
+        exec.options
+            .insert("t.block".into(), late(|o| o.acks_on_timeout = false));
+        let h = start(broker, exec);
+        h.wait_state("h", TaskState::Started).await;
+        h.shutdown.cancel();
+        gate.add_permits(1);
+        h.handle.await.unwrap().unwrap();
+        assert_eq!(h.broker.queue_len("celery"), 1, "requeued");
+        let meta = h.backend.stored("h").expect("failure stored");
+        assert_eq!(meta.result["exc_type"], json!("TimeLimitExceeded"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn task_ignore_result_skips_store() {
         let broker = Arc::new(MemoryBroker::new());
         broker.push(
@@ -1491,6 +1522,26 @@ mod tests {
         assert_eq!(h.exec.run_count(), 1);
         assert_eq!(h.broker.unacked_count(), 2, "at most `concurrency` held");
         assert_eq!(h.broker.queue_len("celery"), 7);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_message_expiring_while_held_is_revoked() {
+        let broker = Arc::new(MemoryBroker::new());
+        let expiring = || Msg {
+            expires: Some(Utc::now() + chrono::Duration::seconds(2)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("x1", "t.add", json!([1]), expiring()));
+        broker.push("celery", &message("x2", "t.add", json!([1]), expiring()));
+        let mut exec = FakeExecutor::new(2, add_script());
+        exec.options.insert("t.add".into(), rate_limited(0.1));
+        let h = start(broker, exec);
+        // x2's token comes at 10 s, long after it expired at 2 s.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        h.wait_state("x2", TaskState::Revoked).await;
+        assert_eq!(h.exec.run_count(), 1, "the expired message must not run");
+        assert_eq!(h.backend.stored("x2").unwrap().status, TaskState::Revoked);
         h.stop().await;
     }
 
@@ -1780,6 +1831,31 @@ mod tests {
         assert_eq!(h.consumer.drain_detached(Duration::from_secs(5)).await, 0);
         assert_eq!(h.backend.stored("n").unwrap().status, TaskState::Success);
         assert_eq!(h.record("n").await.unwrap().state, TaskState::Success);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_timeout_restores_acks_late_jobs_killed_after_it() {
+        // Jobs left at the shutdown timeout are killed next: an acks_late one
+        // must get its message back, as at a cold shutdown.
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("q", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, Box::new(|job| failed(job, "WorkerLostError")));
+        exec.gate = Some(gate.clone());
+        exec.options.insert("t.block".into(), late(|_| {}));
+        let mut c = cfg();
+        c.shutdown_timeout = Some(Duration::from_secs(1));
+        let mut h = start_with(broker, exec, c);
+        h.wait_state("q", TaskState::Started).await;
+        h.shutdown.cancel();
+        (&mut h.handle).await.unwrap().unwrap();
+        gate.add_permits(1); // the pool kill resolves it as WorkerLostError
+        assert_eq!(h.consumer.drain_detached(Duration::from_secs(5)).await, 0);
+        assert_eq!(h.broker.queue_len("celery"), 1, "restored");
+        assert!(h.backend.stored("q").is_none());
     }
 
     #[tokio::test(start_paused = true)]

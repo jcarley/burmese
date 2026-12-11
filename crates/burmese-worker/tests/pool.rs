@@ -507,3 +507,27 @@ async fn hard_limit_timer_is_disarmed_by_done() {
     assert_eq!(pool.workers()[0].pid, pid);
     stop(pool).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_limit_timer_ends_with_its_job() {
+    // A retry keeps its task id: the first run's limit must not kill the next run.
+    let Some(cfg) = config(1, 1) else { return };
+    let pool = start(&cfg).await;
+    let first = Job {
+        time_limit: Some(1.0),
+        ..job("add", vec![json!(1), json!(1)])
+    };
+    let again = Job {
+        id: first.id.clone(),
+        ..job("sleep_for", vec![json!(2)])
+    };
+    let out = timeout(T, async { pool.acquire().await.run(first).await })
+        .await
+        .unwrap();
+    assert_eq!(out.state, OutcomeState::Success);
+    let out = timeout(T, async { pool.acquire().await.run(again).await })
+        .await
+        .unwrap();
+    assert_eq!(out.state, OutcomeState::Success, "{out:?}");
+    stop(pool).await;
+}
