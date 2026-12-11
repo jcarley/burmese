@@ -151,8 +151,9 @@ across the processes. `worker_max_tasks_per_child` recycles the same way.
 
 The first SIGTERM or SIGINT is a warm shutdown: Burmese stops taking messages,
 gives back tasks waiting for their ETA, and waits for running tasks. A second
-signal is a cold shutdown: running tasks are killed and fail with
-`WorkerLostError`. In a container, run under an init (`docker run --init`,
+signal, or SIGQUIT, is a cold shutdown: running tasks are killed. An
+`acks_late` task's message goes back on the queue to run again; any other
+task fails with `WorkerLostError`. In a container, run under an init (`docker run --init`,
 `tini`).
 
 ## Writing tasks
@@ -201,6 +202,15 @@ def send_welcome(user_id):
 - Retries: `self.retry()` with `countdown`, `eta`, `exc` and `max_retries`.
   The task shows as `RETRY` until it runs again.
 - `expires`: an expired task isn't run and is stored as `REVOKED`.
+- Task options, as Celery documents them: `acks_late`,
+  `reject_on_worker_lost`, `acks_on_failure_or_timeout`, `ignore_result`,
+  `store_errors_even_if_ignored`, `track_started` and `rate_limit`. Raising
+  `Reject` or `Ignore` in a task works as under Celery.
+- Time limits: `time_limit` kills the task's worker process and fails the task
+  with `TimeLimitExceeded`. Other tasks running in that process fail with
+  `WorkerLostError`. `soft_time_limit` raises `SoftTimeLimitExceeded` in the
+  task. With `--threads 1` it also interrupts `sleep` and waits on sockets.
+  With more threads, it only arrives once the task is running Python code again.
 - Priorities, with Celery's Redis priority steps.
 - `self.request` (id, retries, args and so on) and `current_task`.
 - Task logging with `get_task_logger`, formatted as Celery does.
@@ -220,7 +230,9 @@ def send_welcome(user_id):
   JSON serializer. Messages using pickle, msgpack or compression are acked and
   dropped, as Celery does with a message it can't decode.
 - **Keep ETAs shorter than `visibility_timeout`** (default 1 hour), as with
-  Celery on Redis. A message held longer can be delivered twice.
+  Celery on Redis. A message held longer can be delivered twice. The same goes
+  for `acks_late` tasks that run longer, and for messages waiting on a
+  `rate_limit`.
 
 ## The dashboard (Django admin)
 
@@ -234,6 +246,8 @@ INSTALLED_APPS = [
 
 Run `python manage.py migrate`. It creates no tables, only two permissions.
 The admin then shows **Burmese → Tasks**:
+
+![The Burmese task dashboard in the Django admin](docs/images/dashboard-tasks.png)
 
 - **Tasks**: queued, scheduled, running, succeeded, failed, retried and
   revoked, each with its arguments, result or traceback, worker, and times.
@@ -273,9 +287,6 @@ to queues that only Celery consumes.
 Burmese logs a startup warning when your app uses something it doesn't
 handle. Planned, roughly in order:
 
-- **Task options:** `acks_late`, `reject_on_worker_lost`, `time_limit`,
-  `soft_time_limit`, `rate_limit`, `track_started`, `ignore_result` and
-  prefetch tuning. For now tasks are acked early and never time- or rate-limited.
 - **A native Python API** (`from burmese import Celery, shared_task`), so
   Celery can be uninstalled.
 - **Workflows:** `chain`, `group`, `chord`, `link` / `link_error`. A task
@@ -286,7 +297,11 @@ handle. Planned, roughly in order:
 - **Operations:** `celery inspect` / `celery control` (including revoke),
   task events for Flower, and Celery signals (`task_prerun`, `task_failure`, ...).
 
-Also not supported: brokers or result backends other than Redis, Redis
+Burmese never prefetches: it takes a message only when it has a free slot. It
+accepts `worker_prefetch_multiplier` and ignores it.
+
+Also not supported: `retry_on_worker_lost`, `worker_soft_shutdown_timeout`,
+`worker_eta_task_limit`, brokers or result backends other than Redis, Redis
 Sentinel and Unix sockets, `global_keyprefix`, serializers other than JSON,
 and Windows.
 
