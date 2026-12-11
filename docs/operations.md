@@ -1,7 +1,7 @@
 # Running Burmese in production
 
-Operational notes for `burmese -A proj worker`. Where Burmese differs from
-`celery worker`, it says so.
+Operational notes for `burmese -A proj worker` and for apps built on the
+`burmese` package. Where Burmese differs from Celery, it says so.
 
 ## Requirements
 
@@ -9,7 +9,9 @@ Operational notes for `burmese -A proj worker`. Where Burmese differs from
   which Redis 5 rejects. Redis is both the broker and the result backend;
   `redis://` and `rediss://` URLs are supported, sentinel and Unix sockets are
   not.
-- Python 3.10+, Celery 5.3+ (tested with 5.3.6 and 5.7), Linux or macOS.
+- Python 3.10+, Linux or macOS. Celery isn't needed. The worker also runs
+  unchanged Celery apps (`celery.Celery`), which need Celery 5.3+ installed
+  (tested with 5.3.6 and 5.7); `pip install "burmese[interop]"` pulls it in.
 
 ## Processes
 
@@ -42,6 +44,17 @@ Ctrl-\\) is handled once, by the supervisor.
 
 ## Configuration read from `app.conf`
 
+`burmese.Celery` reads configuration as Celery does: `Celery(main, broker=,
+backend=, include=)`, `config_from_object()` with a module path or an object
+and an optional `namespace` (Django: `namespace="CELERY"` reads only
+`CELERY_*` settings), and `conf.update()`. Keys are Celery's lowercase names,
+with Celery 5.7's defaults; Celery's old uppercase names (`BROKER_URL`, ...)
+aren't read. Sources stay live, as in Celery: a setting changed on the object
+later (Django's `override_settings`) is seen. The `CELERY_BROKER_URL` and
+`CELERY_RESULT_BACKEND` environment variables win over the configuration, as
+in Celery. Keys Burmese doesn't use are kept, so the worker can warn about
+them.
+
 | Celery setting | Burmese |
 | --- | --- |
 | `broker_url`, `result_backend` | Redis only; anything else fails at startup. No `result_backend`: results aren't stored (Celery's `DisabledBackend`). |
@@ -70,6 +83,49 @@ These cover ordinary stalls (a `BGSAVE` fork, a failover, a slow TLS link);
 redis-rs's own 0.5 s default would lose messages on them. `BRPOP` has no
 response timeout; a reply later than its timeout + 10 s means a dead link and
 the connection is rebuilt.
+
+## Clients: publishing and waiting
+
+The `burmese` package publishes and waits through Rust (`burmese._native.Client`),
+over the same Redis settings and timeouts as the worker.
+
+- **Publishing.** `.delay()`, `.apply_async()` and `send_task()` build a
+  Celery protocol v2 message (headers, properties and body as Celery 5.7
+  writes them) and `LPUSH` it onto the queue's list, or its priority list.
+  `expires` also sets the message's `expiration`. A naive `eta` or `expires`
+  datetime is sent as is, and workers (Celery's and Burmese's) read it as UTC,
+  as in Celery 5.7. A task published from inside a task carries the running
+  task's `root_id` and `parent_id`. A publish that fails on a connection error
+  is retried 3 times (0 s, 0.2 s, 0.2 s apart: Celery's default
+  `task_publish_retry_policy`); a timeout isn't, since the message may have
+  been queued and a retry would run the task twice.
+- **Routing.** The queue comes from the call's `queue=`, else `task_routes`,
+  else `task_default_queue`. `task_routes` takes a dict (exact names, globs,
+  `re.compile()` patterns), a list of those, or router functions; a route's
+  value may be a queue name or a dict with `queue` and `priority`.
+- **Waiting.** `AsyncResult.get()` reads the stored result; when it isn't
+  ready yet it subscribes to the result's channel (`celery-task-meta-<id>`)
+  and reads again, as Celery's Redis backend does, so a result stored before
+  the subscribe isn't missed. A dropped subscription is reopened. Custom
+  states (`update_state(state="PROGRESS", meta=...)`) read as not ready, with
+  `.state` and `.info` showing them. It
+  rereads every `redis_socket_timeout` (Celery's default: 120 s) while waiting, and `timeout=` raises
+  `TimeoutError`. Ctrl-C interrupts it. Without `result_backend`, `.get()`
+  raises `NotImplementedError` (Celery's "No result backend is configured").
+  `.get()` inside a task raises `RuntimeError`, as Celery's does.
+- **Connections.** One client per process, made on first use and remade after
+  a fork. Worker processes make theirs after they are forked from the zygote,
+  which never opens a connection.
+- **Retries.** `self.retry()` republishes the message with the same task id,
+  `retries + 1` and the original queue and priority (Celery's defaults:
+  `max_retries` 3, `default_retry_delay` 180 s). A failed republish turns into
+  `Reject(requeue=False)`, as Celery does. In eager mode the task runs again
+  at once, as Celery's `apply()` does.
+- **Eager mode.** With `task_always_eager`, `.delay()` runs the task in the
+  caller and returns an `EagerResult`; `task_eager_propagates` re-raises its
+  exception. Arguments go through the JSON serializer first, as in Celery; one
+  that can't be encoded raises `burmese.exceptions.EncodeError` (kombu's in
+  Celery), eagerly or not.
 
 ## Memory limit
 
@@ -159,9 +215,9 @@ Add `"burmese.contrib.django"` to `INSTALLED_APPS` and run `migrate` (it
 creates no table, only the `burmese.view_task` and `burmese.change_task`
 permissions): the admin gets Burmese > Tasks, with Queues and Workers pages.
 Superusers see it; other staff need `view_task` to look and `change_task` to
-retry or delete tasks. The Celery
-app is Celery's current app (a standard Django project sets it in
-`proj/__init__.py`), or `BURMESE_CELERY_APP = "proj.celery:app"`. It reads
+retry or delete tasks. The app is the current app, Burmese's or else
+Celery's (a standard Django project sets it in `proj/__init__.py`), or
+`BURMESE_CELERY_APP = "proj.celery:app"`. It reads
 the same queues as a worker without `-Q` (`task_queues`, else
 `task_default_queue`), 50 tasks a page, newest first. "Live poll" reloads the
 page every 3 s.

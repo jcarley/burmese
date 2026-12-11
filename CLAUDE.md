@@ -17,13 +17,13 @@ Burmese is a Rust replacement for the Python background job runner [Celery](http
 
 ## Current state
 
-The worker MVP exists: a Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a maturin-built Python package, interoperating with real Celery 5.3 and 5.7 producers and workers on the same Redis.
+The worker and the drop-in Python package exist: a Cargo workspace (`resolver = "3"`, edition 2024, members `crates/*`) plus a maturin-built Python package, interoperating with real Celery 5.3 and 5.7 producers and workers on the same Redis.
 
 - `crates/burmese-core`: broker-agnostic types and traits (protocol v2 parsing, result meta, task states, in-memory fakes).
 - `crates/burmese-redis`: Redis broker/result backend/task state store (the only crate that may use the `redis` crate or name Redis keys).
 - `crates/burmese-worker`: tokio supervisor, consumer loop, cgroup v2 sizing, and the M×N process pool (zygote-forked processes × threads, memory guard).
 - `crates/burmese-py`: PyO3 extension, built as `burmese._native` (abi3-py310). Its `extension-module` feature is enabled only by maturin, so plain `cargo build/test` links normally.
-- `python/burmese/`: the Python package. `cli.py` (`burmese -A APP worker`) loads the app only to read its config, then re-execs (same PID) into `_supervise.py`, which imports only `_native` and runs the Rust supervisor; the config goes through an inherited unlinked file, never argv/env (credentials). Keep `_supervise` free of app/Celery/Django imports: the supervisor must not hold the app. `_child/` is the zygote and task runner; `_app.py` loads the app and sets up task logging. `pyproject.toml` configures maturin.
+- `python/burmese/`: the Python package, Celery's API under Celery's import paths, importing no Celery, kombu or billiard (iteration 5): `burmese` (`Celery`, `Task`, `shared_task`, `Queue`, `current_app`; `app.py`, `task.py`), `burmese.exceptions`, `burmese.result` (`AsyncResult`, `EagerResult`), `burmese.states`, `burmese.utils.log`. Config is `_config.Settings` (Celery 5.7's defaults, lowercase keys), routing `_routes.py`, the task stack and current app `_state.py`, exceptions on the wire `_wire.py` (Celery's `exception_to_python`: `sys.modules` only, else a synthesized class). Publishing and waiting go through `_native.Client` (`crates/burmese-py/src/client.rs`: `burmese_core::protocol::build_message` + `Publisher`, `ResultBackend::wait` = SUBSCRIBE then GET), one per process via `_client.client_for` (remade after fork; never in the zygote). `_compat.for_app(app)` gives the worker side (runner, limits, CLI, dashboard) Burmese's or Celery's pieces depending on the app's kind; only a `celery.Celery` app makes Burmese import Celery. `cli.py` (`burmese -A APP worker`) loads the app only to read its config, then re-execs (same PID) into `_supervise.py`, which imports only `_native` (importing it also runs `burmese/__init__.py`, which loads the package's stdlib-only modules, never the app, Celery or Django) and runs the Rust supervisor; the config goes through an inherited unlinked file, never argv/env (credentials). Keep `_supervise` free of app/Celery/Django imports: the supervisor must not hold the app. `_child/` is the zygote and task runner; `_app.py` finds (`find_app`, `celery -A`'s rules) and loads the app and sets up task logging. `pyproject.toml` configures maturin.
 - Dev Python is pinned to 3.12 (`.python-version`); `make dev` creates `.venv` with uv and runs `maturin develop`.
 - Operational behavior (Redis ≥ 6, PID 1 needs `--init`, which `app.conf` settings are honored or rejected, Redis timeouts, queue defaults, memory limit, delivery caveats) lives in `docs/operations.md`; keep it current when behavior changes.
 - Every Redis connection is built through `crates/burmese-redis/src/client.rs`, which applies `RedisConfig.socket_timeout` / `socket_connect_timeout` (defaults 10 s / 5 s, from `broker_transport_options` / `redis_socket_*`); never redis-rs's 0.5 s / 1 s defaults.
@@ -35,19 +35,20 @@ Running the worker: `make dev`, then `cd testapps/django_app && burmese -A proj 
 
 Test layout:
 - Rust: unit tests in each crate, integration tests in `crates/*/tests/` (Redis-backed ones need `make up`; some need `BURMESE_PY`, set by `make test-rust`). Golden Celery wire fixtures live in `crates/burmese-core/tests/fixtures/celery-{5.3,5.7}/` (`make fixtures` recaptures them).
-- Python (`tests/`): `conftest.py` and `workers.py` are the harness (sample Django app in `testapps/django_app`, real Celery/Burmese worker subprocesses). `test_celery_baseline.py` runs every Celery baseline test against both workers; `test_e2e_interop.py` covers mixed fleets, restore after a crash, round-trips and the PSS memory comparison (Linux only: `make test-linux-memory` runs it in a Docker container, `tests/linux/Dockerfile`; `make test-linux` runs everything there, including the Linux-only cgroup/memory-guard tests).
+- Python (`tests/`): `conftest.py` and `workers.py` are the harness (sample Django app in `testapps/django_app`: `proj`/`sampleapp` on `burmese`, and `celery_peer`, a real-Celery twin registering the same `sampleapp.tasks.*` names; real Celery/Burmese worker subprocesses). `test_celery_baseline.py` runs every baseline test on three legs (`conftest.LEGS`): `celery` (peer app, Celery client and worker: the oracle), `burmese-celery-app` (Celery client, `burmese -A celery_peer worker`) and `burmese` (Burmese client, `burmese -A proj worker`). Tests needing Celery are marked `needs_celery` and skip without it (`make test-no-celery`); `test_testapp_imports.py` keeps `proj`/`sampleapp` free of Celery imports; `test_e2e_interop.py` covers mixed fleets, restore after a crash, round-trips and the PSS memory comparison (Linux only: `make test-linux-memory` runs it in a Docker container, `tests/linux/Dockerfile`; `make test-linux` runs everything there, including the Linux-only cgroup/memory-guard tests).
 
 New crates go under `crates/` and are picked up by the `members` glob. Update this file as more pieces land.
 
 ## Commands
 
 ```sh
-make dev                             # uv venv + install maturin and '.[test]' + maturin develop
+make dev                             # uv venv + install maturin and '.[test,interop]' + maturin develop
 make test                            # test-rust + test-python
 make test-rust                       # cargo test --workspace (exports BURMESE_PY=.venv/bin/python)
 make test-python                     # uv run pytest tests
 make lint                            # cargo fmt --check + clippy -D warnings
-make test-matrix                     # make test on Celery 5.3.6 (.matrix-venv-5.3) and latest 5.7 (.venv)
+make test-no-celery                  # Python tests in .no-celery-venv (no celery/kombu/billiard)
+make test-matrix                     # make test on Celery 5.3.6 (.matrix-venv-5.3) and latest 5.7 (.venv), then test-no-celery
 make test-linux                      # Linux container (2 CPUs, 2 GiB): full Rust + Python suites (needs make up)
 make test-linux-memory               # Linux container (2 CPUs, 2 GiB): PSS memory test, Burmese vs Celery
 make fixtures                        # recapture golden wire fixtures from real Celery 5.3 and 5.7

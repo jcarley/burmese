@@ -1,9 +1,10 @@
 # Burmese
 
-Burmese is a Rust worker for [Celery](https://docs.celeryq.dev/) apps. Start
-`burmese -A proj worker` where you ran `celery -A proj worker`. Your tasks,
-your `.delay()` calls and your `AsyncResult(...).get()` keep working, with no
-code changes.
+Burmese is a Rust replacement for [Celery](https://docs.celeryq.dev/). Change
+`from celery import ...` to `from burmese import ...`, start
+`burmese -A proj worker` where you ran `celery -A proj worker`, and uninstall
+Celery. Your tasks, your `.delay()` calls and your `AsyncResult(...).get()`
+keep working. An unchanged Celery app works too: Burmese's worker runs it as is.
 
 Why use it:
 
@@ -20,23 +21,23 @@ Why use it:
 
 Redis is the only broker and the only result backend.
 
-> **Status: early.** The worker is usable against existing Celery apps. Your
-> code still imports `celery`, which Burmese uses to find your tasks. A
-> drop-in `burmese` Python API, workflows (chains, groups, chords) and a
+> **Status: early.** The worker and the `burmese` Python package are usable,
+> with Celery installed or not. Workflows (chains, groups, chords) and a
 > built-in scheduler are planned. See [What isn't supported yet](#what-isnt-supported-yet).
 
 ## Requirements
 
 - Linux or macOS (no Windows)
 - Python 3.10+
-- Celery 5.3+ installed in your app's environment (tested with 5.3.6 and 5.7)
+- Celery is not required. To keep running a Celery app, or to mix Celery
+  processes in, Celery 5.3+ (tested with 5.3.6 and 5.7)
 - Redis 6.0+ as both broker and result backend (`redis://` or `rediss://`)
 - A Rust toolchain to build from source (Burmese isn't on PyPI yet)
 - Django 5.0+, only if you want the dashboard
 
 ## Installation
 
-Install Burmese into the virtualenv your Celery app runs in:
+Install Burmese into your app's virtualenv:
 
 ```sh
 pip install /path/to/burmese              # builds the Rust extension with maturin
@@ -47,11 +48,11 @@ This installs the `burmese` command.
 
 ## Quick start
 
-Take an ordinary Celery app:
+An app looks exactly like a Celery app, importing from `burmese`:
 
 ```python
 # proj/celery.py
-from celery import Celery
+from burmese import Celery
 
 app = Celery("proj", broker="redis://localhost:6379/0", backend="redis://localhost:6379/0")
 
@@ -66,7 +67,7 @@ Run Burmese in place of `celery worker`:
 burmese -A proj worker -l info
 ```
 
-Send tasks exactly as before. Burmese runs them and stores the results:
+Send tasks as with Celery. Burmese publishes them, runs them and stores the results:
 
 ```python
 >>> from proj.celery import add
@@ -78,12 +79,12 @@ Send tasks exactly as before. Burmese runs them and stores the results:
 
 ### In a Django project
 
-Use Celery's standard Django setup:
+Use Celery's standard Django setup, importing from `burmese`:
 
 ```python
 # proj/celery.py
 import os
-from celery import Celery
+from burmese import Celery
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "proj.settings")
 
@@ -110,6 +111,34 @@ Then run from the project directory:
 ```sh
 burmese -A proj worker -l info
 ```
+
+## Moving from Celery
+
+Change the imports; the names, arguments and defaults are Celery's:
+
+| Celery | Burmese |
+| --- | --- |
+| `from celery import Celery, Task, shared_task, current_app` | `from burmese import Celery, Task, shared_task, current_app` |
+| `from kombu import Queue` | `from burmese import Queue` |
+| `from celery.exceptions import Retry, Reject, Ignore, ...` | `from burmese.exceptions import Retry, Reject, Ignore, ...` |
+| `from celery.result import AsyncResult` | `from burmese.result import AsyncResult` |
+| `from celery import states` | `from burmese import states` |
+| `from celery.utils.log import get_task_logger` | `from burmese.utils.log import get_task_logger` |
+
+Then replace `celery -A proj worker` with `burmese -A proj worker` and remove
+Celery from your requirements. Configuration stays where it is: `app.conf`,
+`config_from_object(..., namespace="CELERY")`, Django `CELERY_*` settings,
+with Celery's lowercase names and defaults (`BROKER_URL`-style uppercase
+names aren't read).
+
+You can also move in two steps: keep your Celery app and run only the worker
+under Burmese (`burmese -A proj worker` accepts either kind of app), then
+switch the imports.
+
+Results written by Burmese and by Celery are interchangeable. An exception
+from `.get()` is rebuilt the way Celery does it: the original class when its
+module is already imported, else a class of the same name. Celery's own
+exceptions come back as `burmese.exceptions` classes.
 
 ## Running the worker
 
@@ -158,12 +187,12 @@ task fails with `WorkerLostError`. In a container, run under an init (`docker ru
 
 ## Writing tasks
 
-Write tasks with Celery's own API. Burmese finds them in your app's task
-registry, the same way `celery worker` does.
+Write tasks with Celery's API, imported from `burmese`. The worker finds them
+in your app's task registry, the same way `celery worker` does.
 
 ```python
-from celery import shared_task
-from celery.utils.log import get_task_logger
+from burmese import shared_task
+from burmese.utils.log import get_task_logger
 
 logger = get_task_logger(__name__)
 
@@ -194,13 +223,24 @@ def send_welcome(user_id):
   classes. The hooks `before_start`, `on_success`, `on_failure`, `on_retry`
   and `after_return` run as under Celery.
 - Calling a task: `.delay()`, `.apply_async()` with `countdown`, `eta`,
-  `expires`, `queue` and `priority`, and `send_task()`. These still go through
-  Celery's client code.
-- Results: `AsyncResult.get()`, `.state`, `.result`, `.traceback`. A
-  successful task stores `SUCCESS` and its return value; an exception stores
-  `FAILURE` with its traceback.
-- Retries: `self.retry()` with `countdown`, `eta`, `exc` and `max_retries`.
-  The task shows as `RETRY` until it runs again.
+  `expires`, `queue`, `priority` and `task_id`, and `send_task()`. Messages
+  are built and published in Rust, in Celery's format.
+- Routing: `task_routes` as a dict, a list of dicts, glob and `re.compile()`
+  patterns, or router functions; `task_queues` and `task_default_queue`.
+- Results: `AsyncResult.get(timeout=, propagate=)`, `.ready()`,
+  `.successful()`, `.failed()`, `.state`, `.result`, `.traceback`,
+  `.forget()`. A successful task stores `SUCCESS` and its return value; an
+  exception stores `FAILURE` with its traceback. `.get()` waits on the result
+  channel, as Celery's Redis backend does, and raises Celery's error when
+  called inside a task.
+- Retries: `self.retry()` with `countdown`, `eta`, `exc`, `max_retries` and
+  `throw`, and `autoretry_for` with `retry_kwargs`, `retry_backoff`,
+  `retry_backoff_max` and `retry_jitter`. The task shows as `RETRY` until it
+  runs again.
+- Progress: `self.update_state(state="PROGRESS", meta={...})`, read back with
+  `.state` and `.info`.
+- Eager mode: `task_always_eager`, `task_eager_propagates`, `.apply()` and
+  calling a task directly (`add(2, 3)`).
 - `expires`: an expired task isn't run and is stored as `REVOKED`.
 - Task options, as Celery documents them: `acks_late`,
   `reject_on_worker_lost`, `acks_on_failure_or_timeout`, `ignore_result`,
@@ -261,8 +301,9 @@ The admin then shows **Burmese → Tasks**:
   the Celery result stays.
 
 Superusers see everything. Other staff need `burmese.view_task` to look and
-`burmese.change_task` to retry or delete. The dashboard uses Celery's current
-app. Set `BURMESE_CELERY_APP = "proj.celery:app"` to choose another.
+`burmese.change_task` to retry or delete. The dashboard uses the current app
+(Burmese's, else Celery's). Set `BURMESE_CELERY_APP = "proj.celery:app"` to
+choose another.
 
 Tasks run by real Celery workers show in reduced form: final state, result or
 error, labelled "run by a Celery worker". Celery workers aren't listed on the
@@ -272,7 +313,8 @@ Workers page.
 
 Burmese and Celery processes can share the same Redis and queues:
 
-- Celery clients send tasks that Burmese workers run.
+- Celery clients send tasks that Burmese workers run, and Burmese clients send
+  tasks that Celery workers run (retries included).
 - Celery workers and Burmese workers consume the same queue without losing or
   duplicating messages, and messages from a crashed worker of either kind are
   restored.
@@ -287,15 +329,15 @@ to queues that only Celery consumes.
 Burmese logs a startup warning when your app uses something it doesn't
 handle. Planned, roughly in order:
 
-- **A native Python API** (`from burmese import Celery, shared_task`), so
-  Celery can be uninstalled.
-- **Workflows:** `chain`, `group`, `chord`, `link` / `link_error`. A task
-  carrying a workflow still runs, but the workflow isn't followed, with a
-  warning in the log.
+- **Workflows:** signatures (`.s()`, `.si()`), `chain`, `group`, `chord`,
+  `link` / `link_error`. The `burmese` package doesn't have them yet. A task
+  sent by Celery carrying a workflow still runs, but the workflow isn't
+  followed, with a warning in the log.
 - **Periodic tasks:** a built-in scheduler that reads `beat_schedule`, with
   schedules editable from the admin. Until then, keep running `celery beat`.
 - **Operations:** `celery inspect` / `celery control` (including revoke),
-  task events for Flower, and Celery signals (`task_prerun`, `task_failure`, ...).
+  task events for Flower, `revoke`, and Celery signals (`task_prerun`,
+  `task_failure`, ...).
 
 Burmese never prefetches: it takes a message only when it has a free slot. It
 accepts `worker_prefetch_multiplier` and ignores it.
@@ -303,7 +345,8 @@ accepts `worker_prefetch_multiplier` and ignores it.
 Also not supported: `retry_on_worker_lost`, `worker_soft_shutdown_timeout`,
 `worker_eta_task_limit`, brokers or result backends other than Redis, Redis
 Sentinel and Unix sockets, `global_keyprefix`, serializers other than JSON,
-and Windows.
+Celery's uppercase setting names, router classes named by dotted strings in
+`task_routes`, and Windows.
 
 See [`docs/operations.md`](docs/operations.md) for which `app.conf` settings
 are honored, timeouts, delivery details and production notes.
@@ -314,6 +357,7 @@ are honored, timeouts, delivery details and production notes.
 make up          # start Redis for tests (Docker)
 make dev         # create .venv with uv, install deps, build the extension
 make test        # Rust and Python test suites
+make test-no-celery  # the Python suite in a venv without Celery
 make lint        # cargo fmt --check and clippy
 ```
 
@@ -325,8 +369,8 @@ The repository is a Cargo workspace plus a maturin-built Python package:
 | `crates/burmese-redis` | The Redis implementations (the only crate that talks to Redis) |
 | `crates/burmese-worker` | Supervisor, consumer, and the process × thread pool |
 | `crates/burmese-py` | PyO3 extension (`burmese._native`) |
-| `python/burmese` | CLI, task runner and the Django dashboard |
-| `testapps/django_app` | Sample Django + Celery project used by the tests |
+| `python/burmese` | The Celery-compatible package, CLI, task runner and the Django dashboard |
+| `testapps/django_app` | Sample Django project used by the tests: `proj` on `burmese`, `celery_peer` its real-Celery twin |
 
 Try the sample app's worker with
 `cd testapps/django_app && ../../.venv/bin/burmese -A proj worker -l info`.
