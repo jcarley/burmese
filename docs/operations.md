@@ -99,6 +99,10 @@ over the same Redis settings and timeouts as the worker.
   is retried 3 times (0 s, 0.2 s, 0.2 s apart: Celery's default
   `task_publish_retry_policy`); a timeout isn't, since the message may have
   been queued and a retry would run the task twice.
+- **Argument check.** Before publishing (eagerly too), the arguments are bound
+  to the task function's signature and a mismatch raises `TypeError`, as
+  Celery's `typing` check does. Off with `typing=False` on the task or
+  `Celery(strict_typing=False)`.
 - **Routing.** The queue comes from the call's `queue=`, else `task_routes`,
   else `task_default_queue`. `task_routes` takes a dict (exact names, globs,
   `re.compile()` patterns), a list of those, or router functions; a route's

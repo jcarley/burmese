@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import os
 import random
 import socket
@@ -95,9 +96,11 @@ class Celery:
         backend: str | None = None,
         include: Any = None,
         set_as_current: bool = True,
+        strict_typing: bool = True,
         **kwargs: Any,
     ):
         self.main = main
+        self.strict_typing = strict_typing
         preconf = {k: v for k, v in kwargs.items() if not k.startswith("_")}
         if broker:
             preconf["broker_url"] = broker
@@ -154,6 +157,7 @@ class Celery:
             "__module__": fun.__module__,
             "__qualname__": fun.__qualname__,
             "__wrapped__": fun,
+            "_signature": _signature(fun, bind),
             **options,
         }
         task = type(fun.__name__, (base,), attrs)()
@@ -302,6 +306,18 @@ class Celery:
         from burmese.result import AsyncResult
 
         return AsyncResult(task_id, app=self, **kwargs)
+
+
+def _signature(fun: Any, bound: bool) -> inspect.Signature | None:
+    """What ``apply_async`` checks arguments against (Celery's ``head_from_fun``);
+    a bound task's first parameter is ``self``."""
+    try:
+        sig = inspect.signature(fun)
+    except (TypeError, ValueError):  # a builtin without a signature: unchecked
+        return None
+    if bound:
+        sig = sig.replace(parameters=list(sig.parameters.values())[1:])
+    return sig
 
 
 def _setup_autoretry(task: Task) -> None:

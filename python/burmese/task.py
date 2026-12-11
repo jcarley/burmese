@@ -77,7 +77,10 @@ class Task:
 
     name: str | None = None
     app: Any = None
-    typing = True
+    #: Check arguments against the function before publishing (Celery's);
+    #: default: ``app.strict_typing``.
+    typing: bool | None = None
+    _signature: Any = None  # the function's inspect.Signature (function tasks)
     max_retries: int | None = 3
     default_retry_delay = 3 * 60
     autoretry_for: tuple = ()
@@ -108,6 +111,8 @@ class Task:
         """Fill config-derived attributes and ``task_annotations`` from ``app``."""
         self.app = app
         conf = app.conf
+        if self.typing is None:
+            self.typing = app.strict_typing
         for attr, key in FROM_CONFIG:
             if getattr(self, attr) is None:
                 setattr(self, attr, conf.get(key))
@@ -185,6 +190,8 @@ class Task:
 
     def apply_async(self, args=None, kwargs=None, task_id=None, **options: Any) -> Any:
         app = self._get_app()
+        if self.typing and self._signature is not None:
+            self._signature.bind(*(args or ()), **(kwargs or {}))  # TypeError, as Celery
         preopts = {k: getattr(self, k) for k in EXEC_OPTIONS if getattr(self, k, None) is not None}
         options = {**preopts, **options}
         options.setdefault("ignore_result", self.ignore_result)

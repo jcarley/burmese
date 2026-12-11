@@ -224,7 +224,9 @@ def send_welcome(user_id):
   and `after_return` run as under Celery.
 - Calling a task: `.delay()`, `.apply_async()` with `countdown`, `eta`,
   `expires`, `queue`, `priority` and `task_id`, and `send_task()`. Messages
-  are built and published in Rust, in Celery's format.
+  are built and published in Rust, in Celery's format. Arguments are checked
+  against the task's function first, as Celery does (`TypeError`; turn it off
+  with `@app.task(typing=False)` or `Celery(strict_typing=False)`).
 - Routing: `task_routes` as a dict, a list of dicts, glob and `re.compile()`
   patterns, or router functions; `task_queues` and `task_default_queue`.
 - Results: `AsyncResult.get(timeout=, propagate=)`, `.ready()`,

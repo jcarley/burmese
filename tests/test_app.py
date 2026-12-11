@@ -195,3 +195,43 @@ def test_unencodable_args_raise_encode_error(app, eager):
     app.conf.task_always_eager = eager
     with pytest.raises(EncodeError):
         app.tasks["test_app.add"].delay(object(), 1)
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_wrong_arguments_raise_before_publishing(app, redis_client, eager):
+    # Celery's typing check (Task.typing, default app.strict_typing=True).
+    app.conf.task_always_eager = eager
+
+    @app.task(name="t.typed")
+    def typed(x, y=1):
+        return x + y
+
+    @app.task(name="t.bound_typed", bind=True)
+    def bound_typed(self, x):
+        return x
+
+    for call in (lambda: typed.delay(), lambda: typed.delay(1, 2, 3),
+                 lambda: typed.delay(1, z=2), lambda: bound_typed.delay()):
+        with pytest.raises(TypeError):
+            call()
+    assert redis_client.llen("celery") == 0
+    typed.delay(1, y=2)
+    bound_typed.delay(1)
+
+
+def test_typing_off_publishes_anything(redis_client):
+    from burmese import Celery
+
+    from conftest import REDIS_URL
+
+    loose = Celery("loose", broker=REDIS_URL, set_as_current=False, strict_typing=False)
+
+    @loose.task(name="t.loose")
+    def f(x):
+        return x
+
+    f.delay()
+    app2 = Celery("strict", broker=REDIS_URL, set_as_current=False)
+    h = app2.task(name="t.untyped2", typing=False)(lambda x: x)
+    h.delay()
+    assert redis_client.llen("celery") == 2

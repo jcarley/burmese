@@ -348,6 +348,27 @@ def test_supervisor_module_imports_no_app_code():
     assert r.stdout.strip() == "[]"
 
 
+def test_supervisor_imports_only_native():
+    # The supervisor stays small: importing burmese._native loads no other
+    # burmese module (the package's API is loaded on first use).
+    code = (
+        "import sys, burmese._supervise; "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] == 'burmese'))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(["burmese", "burmese._native", "burmese._supervise"])
+
+
+def test_package_api_loads_on_first_use():
+    import burmese
+
+    assert burmese.Celery.__module__ == "burmese.app"
+    assert {"Celery", "Queue", "Task", "current_app", "shared_task", "__version__"} <= set(dir(burmese))
+    with pytest.raises(AttributeError):
+        burmese.nope  # noqa: B018
+
+
 def test_launcher_execs_into_slim_supervisor(burmese):
     proc = burmese()
     sup = psutil.Process(proc.pid)  # same PID: exec, not a child
