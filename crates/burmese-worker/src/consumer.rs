@@ -11,8 +11,10 @@
 //! 3. expired: ack, store `REVOKED`;
 //! 4. ETA in the future: hold it in memory, unacked, until due (then re-check
 //!    `expires`);
-//! 5. otherwise ack (early, as Celery does), record `Started` and run it on the
-//!    held slot in a spawned task that stores the result and records the outcome.
+//! 5. otherwise ack (early, as Celery does, unless the task is `acks_late`),
+//!    record `Started` and run it on the held slot in a spawned task that
+//!    stores the result, records the outcome and, for `acks_late`, acks or
+//!    requeues (see [`settle`]).
 //!
 //! [`Broker::receive`] is not cancel-safe, so it is never raced against the
 //! shutdown token: it is called with a short timeout and the token is checked
@@ -20,6 +22,7 @@
 //! token. A started [`Slot::run`] is never cancelled.
 use crate::config::WorkerConfig;
 use crate::error::WorkerError;
+use crate::options::TaskOptions;
 use crate::pool::{Executor, Job, Outcome, OutcomeState, Slot};
 use burmese_core::protocol::TaskMessage;
 use burmese_core::result::{ExceptionInfo, ResultMeta};
@@ -351,11 +354,14 @@ impl Inner {
                 msg.task
             );
         }
-        self.ack(&d.tag).await;
+        let opts = self.executor.options(&msg.task);
+        if !opts.acks_late {
+            self.ack(&d.tag).await;
+        }
         let job = build_job(&d, &self.hostname);
         let this = self.clone();
         jobs.spawn(async move {
-            let (msg, envelope) = (d.message, d.envelope.raw);
+            let (msg, envelope, tag) = (d.message, d.envelope.raw, d.tag);
             if let Some(received) = received {
                 this.record(*received).await;
             }
@@ -364,18 +370,34 @@ impl Inner {
                 ..event(&msg, TaskEventKind::Started)
             })
             .await;
+            if opts.track_started && !ignores_result(&msg, &opts) {
+                let meta = ResultMeta::started(msg.id.clone(), slot.pid(), &this.hostname);
+                this.store_result(&msg, meta).await;
+            }
             // Its own task, so a panic in the executor becomes a failure
             // result instead of an acked message stuck at STARTED.
             let outcome = match tokio::spawn(slot.run(job)).await {
                 Ok(o) => o,
                 Err(e) => runner_lost(&msg, e),
             };
-            this.finish(&msg, envelope, outcome).await;
+            if opts.acks_late && settle(&opts, &outcome) == Settle::Requeue {
+                let exc = outcome
+                    .exception
+                    .as_ref()
+                    .map_or("", |e| e.exc_type.as_str());
+                tracing::warn!("task {}[{}] requeued ({exc})", msg.task, msg.id);
+                this.requeue(&tag).await;
+                return;
+            }
+            this.finish(&msg, envelope, outcome, &opts).await;
+            if opts.acks_late {
+                this.ack(&tag).await;
+            }
         });
     }
 
     /// `envelope`: the message as received, stored with a failure for retrying.
-    async fn finish(&self, msg: &TaskMessage, envelope: Value, o: Outcome) {
+    async fn finish(&self, msg: &TaskMessage, envelope: Value, o: Outcome, opts: &TaskOptions) {
         let exc = || {
             o.exception.clone().unwrap_or_else(|| ExceptionInfo {
                 exc_type: "Exception".into(),
@@ -411,7 +433,8 @@ impl Inner {
                 },
             ),
         };
-        if !msg.ignore_result {
+        let store_error = o.state == OutcomeState::Failure && opts.store_errors_even_if_ignored;
+        if !ignores_result(msg, opts) || store_error {
             self.store_result(msg, meta).await;
         }
         self.record(ev).await;
@@ -432,6 +455,12 @@ impl Inner {
         // after the visibility timeout).
         if let Err(e) = self.broker.ack(tag).await {
             tracing::error!("ack of {} failed: {e}", tag.0);
+        }
+    }
+
+    async fn requeue(&self, tag: &DeliveryTag) {
+        if let Err(e) = self.broker.requeue(tag).await {
+            tracing::error!("requeueing {} failed: {e}", tag.0);
         }
     }
 
@@ -484,6 +513,34 @@ impl Inner {
             tracing::warn!("recording {:?} for {} failed: {e}", ev.kind, ev.task_id);
         }
     }
+}
+
+/// What an `acks_late` task's message gets once its outcome is known, as
+/// Celery 5.7's `Request.on_failure` decides it. (`reject(requeue=False)` is
+/// an ack on Redis, so `acks_on_failure = false` acks too.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    Ack,
+    Requeue,
+}
+
+fn settle(opts: &TaskOptions, o: &Outcome) -> Settle {
+    if !opts.acks_late || o.state != OutcomeState::Failure {
+        return Settle::Ack;
+    }
+    let exc = o.exception.as_ref().map_or("", |e| e.exc_type.as_str());
+    let requeue = (exc == "WorkerLostError" && opts.reject_on_worker_lost)
+        || (exc == "TimeLimitExceeded" && !opts.acks_on_timeout);
+    if requeue {
+        Settle::Requeue
+    } else {
+        Settle::Ack
+    }
+}
+
+/// Celery's `get_actual_ignore_result`: the message's flag or the task's.
+fn ignores_result(msg: &TaskMessage, opts: &TaskOptions) -> bool {
+    msg.ignore_result || opts.ignore_result
 }
 
 fn event(msg: &TaskMessage, kind: TaskEventKind) -> TaskEvent {
@@ -1011,6 +1068,198 @@ mod tests {
         h.wait_state("i", TaskState::Success).await;
         assert!(h.backend.stored("i").is_none());
         assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    fn late(f: impl FnOnce(&mut TaskOptions)) -> TaskOptions {
+        let mut o = TaskOptions {
+            acks_late: true,
+            ..TaskOptions::default()
+        };
+        f(&mut o);
+        o
+    }
+
+    fn failed(job: &Job, exc_type: &str) -> Outcome {
+        Outcome {
+            exception: Some(ExceptionInfo {
+                exc_type: exc_type.into(),
+                exc_message: vec![],
+                exc_module: "billiard.exceptions".into(),
+            }),
+            ..outcome(job, OutcomeState::Failure, Value::Null)
+        }
+    }
+
+    fn some_job() -> Job {
+        Job {
+            id: "x".into(),
+            task: "t.block".into(),
+            args: vec![],
+            kwargs: Map::new(),
+            request: Value::Null,
+        }
+    }
+
+    #[test]
+    fn settle_table() {
+        let j = some_job();
+        let lost = failed(&j, "WorkerLostError");
+        let timeout = failed(&j, "TimeLimitExceeded");
+        let boom = failed(&j, "ValueError");
+        let ok = outcome(&j, OutcomeState::Success, json!(1));
+        let early = TaskOptions::default();
+        assert_eq!(settle(&early, &lost), Settle::Ack);
+        assert_eq!(settle(&late(|_| {}), &lost), Settle::Ack);
+        assert_eq!(
+            settle(&late(|o| o.reject_on_worker_lost = true), &lost),
+            Settle::Requeue
+        );
+        assert_eq!(settle(&late(|_| {}), &ok), Settle::Ack);
+        assert_eq!(
+            settle(&late(|o| o.acks_on_failure = false), &boom),
+            Settle::Ack
+        );
+        assert_eq!(settle(&early, &timeout), Settle::Ack);
+    }
+
+    #[test]
+    fn acks_late_timeout_requeues_unless_acks_on_timeout() {
+        let timeout = failed(&some_job(), "TimeLimitExceeded");
+        assert_eq!(settle(&late(|_| {}), &timeout), Settle::Ack);
+        assert_eq!(
+            settle(&late(|o| o.acks_on_timeout = false), &timeout),
+            Settle::Requeue
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acks_late_acks_after_the_outcome() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("l", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        exec.options.insert("t.block".into(), late(|_| {}));
+        let h = start(broker, exec);
+        h.wait_state("l", TaskState::Started).await;
+        assert_eq!(
+            h.broker.unacked_count(),
+            1,
+            "acks_late: unacked while running"
+        );
+        gate.add_permits(1);
+        h.wait_state("l", TaskState::Success).await;
+        assert_eq!(h.broker.unacked_count(), 0);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acks_late_worker_lost_requeues_with_reject_on_worker_lost() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("w", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, Box::new(|job| failed(job, "WorkerLostError")));
+        exec.gate = Some(gate.clone());
+        exec.options
+            .insert("t.block".into(), late(|o| o.reject_on_worker_lost = true));
+        let h = start(broker, exec);
+        h.wait_state("w", TaskState::Started).await;
+        // Stop first, so the requeued message isn't taken again.
+        h.shutdown.cancel();
+        gate.add_permits(1);
+        h.handle.await.unwrap().unwrap();
+        assert_eq!(h.broker.queue_len("celery"), 1, "requeued");
+        assert_eq!(h.broker.unacked_count(), 0);
+        assert!(
+            h.backend.stored("w").is_none(),
+            "no result for a requeued task"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_ignore_result_skips_store() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("i", "t.add", json!([1, 2]), Msg::default()),
+        );
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.options.insert(
+            "t.add".into(),
+            TaskOptions {
+                ignore_result: true,
+                ..TaskOptions::default()
+            },
+        );
+        let h = start(broker, exec);
+        h.wait_state("i", TaskState::Success).await;
+        assert!(h.backend.stored("i").is_none());
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn store_errors_even_if_ignored_stores_failure() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push("celery", &message("e", "t.boom", json!([]), Msg::default()));
+        broker.push("celery", &message("s", "t.add", json!([1]), Msg::default()));
+        let script: Script = Box::new(|job| {
+            let state = if job.task == "t.boom" {
+                OutcomeState::Failure
+            } else {
+                OutcomeState::Success
+            };
+            outcome(job, state, json!(1))
+        });
+        let mut exec = FakeExecutor::new(1, script);
+        let opts = TaskOptions {
+            ignore_result: true,
+            store_errors_even_if_ignored: true,
+            ..TaskOptions::default()
+        };
+        exec.options.insert("t.boom".into(), opts.clone());
+        exec.options.insert("t.add".into(), opts);
+        let h = start(broker, exec);
+        h.wait_state("s", TaskState::Success).await;
+        h.wait_state("e", TaskState::Failure).await;
+        assert_eq!(h.backend.stored("e").unwrap().status, TaskState::Failure);
+        assert!(h.backend.stored("s").is_none(), "successes stay ignored");
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn track_started_stores_started_meta() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("t", "t.block", json!([]), Msg::default()),
+        );
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(1, add_script());
+        exec.gate = Some(gate.clone());
+        exec.options.insert(
+            "t.block".into(),
+            TaskOptions {
+                track_started: true,
+                ..TaskOptions::default()
+            },
+        );
+        let h = start(broker, exec);
+        h.wait_state("t", TaskState::Started).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let meta = h.backend.stored("t").expect("STARTED stored");
+        assert_eq!(meta.status, TaskState::Started);
+        assert_eq!(meta.result["hostname"], json!("burmese@test"));
+        assert_eq!(meta.date_done, None);
+        gate.add_permits(1);
+        h.wait_state("t", TaskState::Success).await;
+        assert_eq!(h.backend.stored("t").unwrap().status, TaskState::Success);
         h.stop().await;
     }
 

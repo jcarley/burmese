@@ -206,6 +206,10 @@ pub trait Executor: Send + Sync {
 #[async_trait]
 pub trait Slot: Send {
     async fn run(self: Box<Self>, job: Job) -> Outcome;
+    /// The process the job will most likely run in (for `track_started`).
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 type Writer = mpsc::UnboundedSender<Vec<u8>>;
@@ -533,6 +537,11 @@ impl Drop for PoolSlot {
 
 #[async_trait]
 impl Slot for PoolSlot {
+    fn pid(&self) -> Option<u32> {
+        let st = self.inner.lock();
+        self.conn.and_then(|id| st.conns.get(&id)).map(|c| c.pid)
+    }
+
     async fn run(mut self: Box<Self>, job: Job) -> Outcome {
         let inner = self.inner.clone();
         let mut frame = Some(Outbound::Run { job: &job }.encode());

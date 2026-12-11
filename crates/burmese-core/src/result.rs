@@ -75,6 +75,16 @@ impl ResultMeta {
         }
     }
 
+    /// `track_started`: STARTED with the running process and worker, as
+    /// Celery's tracer stores it. Not ready, so no `date_done`.
+    pub fn started(task_id: String, pid: Option<u32>, hostname: &str) -> Self {
+        Self::base(
+            task_id,
+            TaskState::Started,
+            json!({"pid": pid, "hostname": hostname}),
+        )
+    }
+
     /// RETRY is not a ready state, so `date_done` stays `None`.
     pub fn retry(task_id: String, exc: ExceptionInfo, traceback: Option<String>) -> Self {
         Self {

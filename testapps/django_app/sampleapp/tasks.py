@@ -177,3 +177,30 @@ def late_dies_once(self):
 @shared_task(rate_limit="60/m")
 def rate_limited():
     return time.time()
+
+
+def _mark_ran(task_id):
+    redis.Redis.from_url(settings.CELERY_BROKER_URL).set(f"testapp:ran:{task_id}", 1)
+
+
+@shared_task(bind=True, acks_late=True)
+def late_dies(self):
+    _attempt(self.request.id)
+    os._exit(1)
+
+
+@shared_task(bind=True, ignore_result=True)
+def ignored(self):
+    _mark_ran(self.request.id)
+    return 1
+
+
+@shared_task(ignore_result=True, store_errors_even_if_ignored=True)
+def ignored_boom():
+    raise ValueError("stored")
+
+
+@shared_task(track_started=True)
+def tracked(seconds):
+    time.sleep(seconds)
+    return seconds

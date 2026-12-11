@@ -1,5 +1,6 @@
 """Baseline tests pinning real Celery behavior (the oracle Burmese must match)."""
 
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -84,3 +85,57 @@ def test_hooks_fire(django_app, celery_worker, redis_client):
         b"on_success",
         b"after_return",
     ]
+
+
+def _redis():
+    import redis
+    from django.conf import settings
+
+    return redis.Redis.from_url(settings.CELERY_BROKER_URL)
+
+
+def _attempts(task_id):
+    return int(_redis().get(f"testapp:attempts:{task_id}") or 0)
+
+
+def test_acks_late_reject_on_worker_lost_redelivers(django_app, celery_worker):
+    t = _tasks()
+    r = t.late_dies_once.delay()
+    assert r.get(timeout=30) == "survived"
+    assert _attempts(r.id) == 2
+
+
+def test_acks_late_worker_lost_is_not_redelivered(django_app, celery_worker):
+    t = _tasks()
+    r = t.late_dies.delay()
+    with pytest.raises(Exception) as ei:
+        r.get(timeout=20)
+    assert type(ei.value).__name__ == "WorkerLostError"
+    time.sleep(3)
+    assert _attempts(r.id) == 1
+
+
+def test_ignore_result_task_option(django_app, celery_worker):
+    t = _tasks()
+    r = t.ignored.delay()
+    wait_for(lambda: _redis().exists(f"testapp:ran:{r.id}"))
+    time.sleep(1)
+    assert r.state == "PENDING"
+    assert not _redis().exists(f"celery-task-meta-{r.id}")
+
+
+def test_store_errors_even_if_ignored(django_app, celery_worker):
+    t = _tasks()
+    r = t.ignored_boom.delay()  # .get() on it returns at once: the result is "ignored"
+    fresh = django_app.AsyncResult(r.id)
+    wait_for(lambda: fresh.state == "FAILURE", timeout=10)
+    assert isinstance(fresh.result, ValueError) and str(fresh.result) == "stored"
+
+
+def test_track_started(django_app, celery_worker):
+    t = _tasks()
+    r = t.tracked.delay(3)
+    wait_for(lambda: r.state == "STARTED", timeout=10)
+    assert "@" in r.info["hostname"]
+    assert isinstance(r.info["pid"], int)
+    assert r.get(timeout=10) == 3
