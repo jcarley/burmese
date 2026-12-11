@@ -182,7 +182,7 @@ mod tests {
             panic!("not a hello");
         };
         assert_eq!(options, None);
-        assert_eq!(TaskOptions::default().acks_on_failure, true);
+        assert!(TaskOptions::default().acks_on_failure);
     }
 
     #[tokio::test]
