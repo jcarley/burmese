@@ -147,8 +147,9 @@ fn plan_push(tag: &str, record: &str, cfg: &RedisConfig) -> Option<(String, Stri
     Some((key, payload.to_string()))
 }
 
-/// kombu `QoS.restore_by_tag(tag, leftmost=False)` on a connection nothing else uses
-/// (`WATCH` state is per connection). Returns whether a message was pushed back.
+/// kombu `QoS.restore_by_tag(tag, leftmost)` on a connection nothing else uses
+/// (`WATCH` state is per connection). `leftmost` pushes with `LPUSH` (consumed
+/// last, as `reject(requeue=True)` does), else `RPUSH` (consumed next). Returns whether a message was pushed back.
 ///
 /// `max_attempts: None` retries an aborted `EXEC` without a cap, like kombu's
 /// `client.transaction`: each abort means another client wrote, so it is not a
@@ -158,6 +159,7 @@ pub(crate) async fn restore_by_tag(
     tag: &str,
     cfg: &RedisConfig,
     max_attempts: Option<usize>,
+    leftmost: bool,
 ) -> Result<bool, RestoreError> {
     let mut attempts = 0;
     while max_attempts.is_none_or(|max| attempts < max) {
@@ -179,7 +181,11 @@ pub(crate) async fn restore_by_tag(
             .hdel(UNACKED, tag)
             .ignore();
         if let Some((key, body)) = &push {
-            pipe.rpush(key, body).ignore();
+            if leftmost {
+                pipe.lpush(key, body).ignore();
+            } else {
+                pipe.rpush(key, body).ignore();
+            }
         }
         // `EXEC` replies nil when a watched key changed: retry from `WATCH`.
         let committed: Option<()> = pipe.query_async(conn).await?;

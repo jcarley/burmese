@@ -338,7 +338,17 @@ impl Broker for RedisBroker {
         let mut tx = self.transaction_conn().await?;
         // Uncapped like kombu's `client.transaction`: a contended restore at warm
         // shutdown must not leave the message waiting a whole visibility timeout.
-        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg, None)
+        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg, None, false)
+            .await
+            .map_err(restore_err)?;
+        Ok(())
+    }
+
+    /// kombu `QoS.reject(tag, requeue=True)`: `restore_by_tag(tag, leftmost=True)`,
+    /// so `LPUSH`, behind what is waiting.
+    async fn requeue(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
+        let mut tx = self.transaction_conn().await?;
+        restore::restore_by_tag(&mut tx, &tag.0, &self.cfg, None, true)
             .await
             .map_err(restore_err)?;
         Ok(())
@@ -360,7 +370,7 @@ impl Broker for RedisBroker {
                     Some(conn) => conn,
                     None => tx.insert(self.transaction_conn().await?),
                 };
-                restore::restore_by_tag(conn, &tag.0, &self.cfg, None)
+                restore::restore_by_tag(conn, &tag.0, &self.cfg, None, false)
                     .await
                     .map(|_| ())
                     .map_err(restore_err)
@@ -424,7 +434,7 @@ impl RedisBroker {
         let mut restored = 0;
         for tag in &tags {
             let attempts = Some(restore::SWEEP_ATTEMPTS);
-            match restore::restore_by_tag(&mut tx, tag, &self.cfg, attempts).await {
+            match restore::restore_by_tag(&mut tx, tag, &self.cfg, attempts, false).await {
                 Ok(true) => restored += 1,
                 Ok(false) => {}
                 // A busy `unacked` hash, not a failure: leave the tag for the next

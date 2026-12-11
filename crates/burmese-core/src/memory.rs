@@ -50,6 +50,27 @@ impl MemoryBroker {
 
     /// Pop one payload. Outer `None`: nothing queued. Inner `None`: payload was
     /// undecodable and has been dropped.
+    /// Back on its queue with `redelivered` set: next to be received (`restore`,
+    /// kombu's `RPUSH`) or last (`requeue`, `LPUSH`). Unknown tags are a no-op.
+    fn put_back(&self, tag: &DeliveryTag, last: bool) -> Result<(), BrokerError> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((queue, payload)) = inner.unacked.remove(&tag.0) else {
+            return Ok(());
+        };
+        let mut v: Value =
+            serde_json::from_slice(&payload).map_err(|e| BrokerError::Message(e.to_string()))?;
+        v["headers"]["redelivered"] = Value::Bool(true);
+        v["properties"]["delivery_info"]["redelivered"] = Value::Bool(true);
+        let bytes = serde_json::to_vec(&v).map_err(|e| BrokerError::Message(e.to_string()))?;
+        let q = inner.queues.entry(queue).or_default();
+        if last {
+            q.push_back(bytes);
+        } else {
+            q.push_front(bytes);
+        }
+        Ok(())
+    }
+
     fn try_pop(&self, queues: &[String]) -> Option<Option<Delivery>> {
         let mut inner = self.inner.lock().unwrap();
         for q in queues {
@@ -100,17 +121,11 @@ impl Broker for MemoryBroker {
     }
 
     async fn restore(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some((queue, payload)) = inner.unacked.remove(&tag.0) else {
-            return Ok(());
-        };
-        let mut v: Value =
-            serde_json::from_slice(&payload).map_err(|e| BrokerError::Message(e.to_string()))?;
-        v["headers"]["redelivered"] = Value::Bool(true);
-        v["properties"]["delivery_info"]["redelivered"] = Value::Bool(true);
-        let bytes = serde_json::to_vec(&v).map_err(|e| BrokerError::Message(e.to_string()))?;
-        inner.queues.entry(queue).or_default().push_back(bytes);
-        Ok(())
+        self.put_back(tag, false)
+    }
+
+    async fn requeue(&self, tag: &DeliveryTag) -> Result<(), BrokerError> {
+        self.put_back(tag, true)
     }
 
     async fn restore_visible(&self) -> Result<usize, BrokerError> {
@@ -386,6 +401,27 @@ mod tests {
         assert_eq!(b.unacked_count(), 1);
         b.ack(&d.tag).await.unwrap();
         assert_eq!(b.unacked_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn memory_requeue_to_back() {
+        let b = MemoryBroker::new();
+        let msg = |id: &str| {
+            let mut v: serde_json::Value = serde_json::from_slice(ADD).unwrap();
+            v["headers"]["id"] = json!(id);
+            v["properties"]["delivery_tag"] = json!(format!("tag-{id}"));
+            serde_json::to_vec(&v).unwrap()
+        };
+        b.push("celery", &msg("a"));
+        b.push("celery", &msg("b"));
+        let q = ["celery".to_string()];
+        let a = b.receive(&q, Duration::ZERO).await.unwrap().unwrap();
+        b.requeue(&a.tag).await.unwrap();
+        let next = b.receive(&q, Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!(next.message.id, "b");
+        let again = b.receive(&q, Duration::ZERO).await.unwrap().unwrap();
+        assert_eq!(again.message.id, "a");
+        assert!(again.message.delivery_info.redelivered);
     }
 
     #[tokio::test]

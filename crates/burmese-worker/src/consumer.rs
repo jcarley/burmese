@@ -1091,6 +1091,12 @@ mod tests {
         ) -> Result<(), burmese_core::traits::BrokerError> {
             self.inner.restore(tag).await
         }
+        async fn requeue(
+            &self,
+            tag: &DeliveryTag,
+        ) -> Result<(), burmese_core::traits::BrokerError> {
+            self.inner.requeue(tag).await
+        }
         async fn restore_visible(&self) -> Result<usize, burmese_core::traits::BrokerError> {
             self.sweeps
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1116,6 +1122,9 @@ mod tests {
             self.0.ack(tag).await
         }
         async fn restore(&self, _: &DeliveryTag) -> Result<(), burmese_core::traits::BrokerError> {
+            std::future::pending().await
+        }
+        async fn requeue(&self, _: &DeliveryTag) -> Result<(), burmese_core::traits::BrokerError> {
             std::future::pending().await
         }
         async fn restore_visible(&self) -> Result<usize, burmese_core::traits::BrokerError> {
