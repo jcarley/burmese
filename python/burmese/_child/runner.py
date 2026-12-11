@@ -18,7 +18,7 @@ from billiard.einfo import ExceptionInfo
 from celery import states
 from celery._state import _task_stack
 from celery.app.trace import task_has_custom
-from celery.exceptions import NotRegistered, Reject, Retry
+from celery.exceptions import Ignore, NotRegistered, Reject, Retry
 from kombu.exceptions import EncodeError
 
 from burmese import _native
@@ -74,6 +74,17 @@ def _trace(task: Any, task_id: str, args: list, kwargs: dict) -> dict:
         # before_start is inside the try, as in Celery: if it raises, the task fails.
         task.before_start(task_id, args, kwargs)
         retval = fun(*args, **kwargs)
+    except Ignore as e:
+        # As Celery's tracer: no state stored, no on_failure (the worker acks).
+        logger.info("Task %s[%s] ignored", task.name, task_id)
+        outcome = _outcome(task_id, states.IGNORED)
+        after = e
+    except Reject as e:
+        logger.info("Task %s[%s] rejected (requeue=%s)", task.name, task_id, e.requeue)
+        einfo = ExceptionInfo()
+        outcome = _outcome(task_id, states.REJECTED, exc=e, einfo=einfo)
+        outcome["requeue"] = bool(e.requeue)
+        after = e
     except Retry as r:
         einfo = ExceptionInfo()
         exc = r.exc if r.exc is not None else r

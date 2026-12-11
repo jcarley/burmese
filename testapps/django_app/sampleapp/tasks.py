@@ -204,3 +204,27 @@ def ignored_boom():
 def tracked(seconds):
     time.sleep(seconds)
     return seconds
+
+
+@shared_task(bind=True)
+def ignores(self):
+    from celery.exceptions import Ignore
+
+    _mark_ran(self.request.id)
+    raise Ignore()
+
+
+@shared_task(bind=True, acks_late=True)
+def late_rejects_once(self):
+    from celery.exceptions import Reject
+
+    if _attempt(self.request.id) == 1:
+        raise Reject("not yet", requeue=True)
+    return "second"
+
+
+@shared_task
+def rejects():
+    from celery.exceptions import Reject
+
+    raise Reject("no", requeue=False)

@@ -380,6 +380,11 @@ impl Inner {
                 Ok(o) => o,
                 Err(e) => runner_lost(&msg, e),
             };
+            // Ignore, and Reject(requeue) of an acked message: nothing to store.
+            let nothing_to_store = matches!(
+                outcome.state,
+                OutcomeState::Ignored | OutcomeState::Rejected { requeue: true }
+            );
             if opts.acks_late && settle(&opts, &outcome) == Settle::Requeue {
                 let exc = outcome
                     .exception
@@ -389,7 +394,9 @@ impl Inner {
                 this.requeue(&tag).await;
                 return;
             }
-            this.finish(&msg, envelope, outcome, &opts).await;
+            if !nothing_to_store {
+                this.finish(&msg, envelope, outcome, &opts).await;
+            }
             if opts.acks_late {
                 this.ack(&tag).await;
             }
@@ -413,7 +420,8 @@ impl Inner {
                     ..event(msg, TaskEventKind::Succeeded)
                 },
             ),
-            OutcomeState::Failure => (
+            OutcomeState::Ignored => return,
+            OutcomeState::Failure | OutcomeState::Rejected { .. } => (
                 ResultMeta::failure(msg.id.clone(), exc(), o.traceback.clone(), Utc::now()),
                 TaskEvent {
                     exception: Some(exc()),
@@ -433,7 +441,11 @@ impl Inner {
                 },
             ),
         };
-        let store_error = o.state == OutcomeState::Failure && opts.store_errors_even_if_ignored;
+        let failed = matches!(
+            o.state,
+            OutcomeState::Failure | OutcomeState::Rejected { .. }
+        );
+        let store_error = failed && opts.store_errors_even_if_ignored;
         if !ignores_result(msg, opts) || store_error {
             self.store_result(msg, meta).await;
         }
@@ -525,8 +537,13 @@ enum Settle {
 }
 
 fn settle(opts: &TaskOptions, o: &Outcome) -> Settle {
-    if !opts.acks_late || o.state != OutcomeState::Failure {
+    if !opts.acks_late {
         return Settle::Ack;
+    }
+    match o.state {
+        OutcomeState::Failure => {}
+        OutcomeState::Rejected { requeue: true } => return Settle::Requeue,
+        _ => return Settle::Ack,
     }
     let exc = o.exception.as_ref().map_or("", |e| e.exc_type.as_str());
     let requeue = (exc == "WorkerLostError" && opts.reject_on_worker_lost)
@@ -1261,6 +1278,44 @@ mod tests {
         h.wait_state("t", TaskState::Success).await;
         assert_eq!(h.backend.stored("t").unwrap().status, TaskState::Success);
         h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_and_ignore_settle() {
+        let broker = Arc::new(MemoryBroker::new());
+        for (id, task) in [("ig", "t.add"), ("rq", "t.block"), ("rn", "t.boom")] {
+            broker.push("celery", &message(id, task, json!([]), Msg::default()));
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        let script: Script = Box::new(|job| {
+            let state = match job.task.as_str() {
+                "t.add" => OutcomeState::Ignored,
+                "t.block" => OutcomeState::Rejected { requeue: true },
+                _ => OutcomeState::Rejected { requeue: false },
+            };
+            outcome(job, state, Value::Null)
+        });
+        let mut exec = FakeExecutor::new(3, script);
+        exec.gate = Some(gate.clone());
+        for task in ["t.add", "t.block", "t.boom"] {
+            exec.options.insert(task.into(), late(|_| {}));
+        }
+        let h = start(broker, exec);
+        h.wait_state("rn", TaskState::Started).await;
+        h.wait_state("rq", TaskState::Started).await;
+        h.wait_state("ig", TaskState::Started).await;
+        h.shutdown.cancel();
+        gate.add_permits(3);
+        h.handle.await.unwrap().unwrap();
+        // Ignore: acked, nothing stored. Reject(requeue): back on the queue.
+        assert!(h.backend.stored("ig").is_none());
+        assert!(h.backend.stored("rq").is_none());
+        assert_eq!(h.broker.queue_len("celery"), 1);
+        assert_eq!(h.broker.unacked_count(), 0);
+        // Reject(requeue=False): FAILURE stored and recorded.
+        assert_eq!(h.backend.stored("rn").unwrap().status, TaskState::Failure);
+        let r = h.store.get("rn").await.unwrap().unwrap();
+        assert_eq!(r.state, TaskState::Failure);
     }
 
     #[tokio::test(start_paused = true)]

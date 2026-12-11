@@ -66,6 +66,12 @@ pub enum OutcomeState {
     Success,
     Failure,
     Retry,
+    /// The task raised `Ignore`: ack, store nothing.
+    Ignored,
+    /// The task raised `Reject`.
+    Rejected {
+        requeue: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -127,6 +127,10 @@ pub fn parse_outcome(v: &Value) -> Result<Outcome, String> {
         Some("SUCCESS") => OutcomeState::Success,
         Some("FAILURE") => OutcomeState::Failure,
         Some("RETRY") => OutcomeState::Retry,
+        Some("IGNORED") => OutcomeState::Ignored,
+        Some("REJECTED") => OutcomeState::Rejected {
+            requeue: v.get("requeue").and_then(Value::as_bool).unwrap_or(false),
+        },
         other => return Err(format!("outcome {id} has unknown state {other:?}")),
     };
     let exception = match v.get("exception") {

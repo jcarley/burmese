@@ -356,3 +356,16 @@ def test_task_options_resolves_celery_attributes(django_app):
     assert opts["sampleapp.tasks.rate_limited"]["rate_limit"] == 1.0
     late = opts["sampleapp.tasks.late_dies_once"]
     assert late["acks_late"] is True and late["reject_on_worker_lost"] is True
+
+
+def test_ignore_outcome(django_app, redis_client):
+    o = run("sampleapp.tasks.ignores", [])
+    assert o["state"] == "IGNORED"
+
+
+def test_reject_outcome(django_app, redis_client):
+    o = run("sampleapp.tasks.rejects", [])
+    assert o["state"] == "REJECTED" and o["requeue"] is False
+    assert o["exception"]["exc_type"] == "Reject"
+    o = run("sampleapp.tasks.late_rejects_once", [])
+    assert o["state"] == "REJECTED" and o["requeue"] is True

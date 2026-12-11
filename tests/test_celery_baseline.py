@@ -139,3 +139,28 @@ def test_track_started(django_app, celery_worker):
     assert "@" in r.info["hostname"]
     assert isinstance(r.info["pid"], int)
     assert r.get(timeout=10) == 3
+
+
+def test_ignore_stores_nothing(django_app, celery_worker):
+    t = _tasks()
+    r = t.ignores.delay()
+    wait_for(lambda: _redis().exists(f"testapp:ran:{r.id}"))
+    time.sleep(1)
+    assert r.state == "PENDING"
+
+
+def test_reject_requeue_acks_late(django_app, celery_worker):
+    t = _tasks()
+    r = t.late_rejects_once.delay()
+    assert r.get(timeout=20) == "second"
+
+
+@pytest.mark.skipif(
+    tuple(int(p) for p in __import__("celery").__version__.split(".")[:2]) < (5, 7),
+    reason="Celery 5.3 stores nothing for Reject(requeue=False); Burmese follows 5.7",
+)
+def test_reject_no_requeue_fails(django_app, celery_worker):
+    t = _tasks()
+    with pytest.raises(Exception) as ei:
+        t.rejects.delay().get(timeout=10)
+    assert type(ei.value).__name__ == "Reject"
