@@ -111,8 +111,10 @@ configured the root logger itself (e.g. through Django's `LOGGING`). A `celery.t
 ## Dashboard (Django admin)
 
 Add `"burmese.contrib.django"` to `INSTALLED_APPS` and run `migrate` (it
-creates no table, only the `burmese.view_task` permission): the admin gets
-Burmese > Tasks. Superusers see it; other staff need `view_task`. The Celery
+creates no table, only the `burmese.view_task` and `burmese.change_task`
+permissions): the admin gets Burmese > Tasks, with Queues and Workers pages.
+Superusers see it; other staff need `view_task` to look and `change_task` to
+retry or delete tasks. The Celery
 app is Celery's current app (a standard Django project sets it in
 `proj/__init__.py`), or `BURMESE_CELERY_APP = "proj.celery:app"`. It reads
 the same queues as a worker without `-Q` (`task_queues`, else
@@ -129,10 +131,35 @@ page every 3 s.
   Celery result (state, result or exception) under All, labelled "run by a
   Celery worker", never under Succeeded or Failed. A task that left the queue
   before anyone looked at Queued doesn't appear.
+- **Queues** lists the configured queues, then any other queue a live Burmese
+  worker consumes (`-Q`), with the messages waiting in each (every priority
+  counted) and how many live workers consume it.
+- **Workers** lists the live Burmese workers (hostname, pid, processes ×
+  threads, queues, start time, last heartbeat). Each worker refreshes its
+  record every 10 s; the record expires 60 s after the last refresh, so a
+  killed worker disappears within a minute. A warm shutdown removes it once
+  the worker has drained. Workers are keyed by node name (`-n`), so two
+  workers with the same name on one host show as one, as with Celery: give
+  each its own `-n`. Real Celery workers aren't listed. Under Running, a task
+  whose worker is no longer listed is marked "(worker gone)".
+- **Retry** (failed tasks a Burmese worker ran, from the Failed list or the
+  task's page) publishes the message the task failed with again: same task id,
+  arguments and `retries`, a new delivery tag, no ETA or expiry. The record
+  moves to Queued at once, so a second click does nothing. A Burmese worker
+  stores the message with each failure (so a failed record holds one more
+  copy of it until it expires); failures from a real Celery worker, or from
+  before the upgrade, have none and can only be deleted. The record is
+  marked first and the message published second: if the dashboard process
+  dies in between, the record shows Queued with no message to run (never two
+  messages); if publishing fails, the record goes back to Failed.
+- **Delete** removes Burmese's record only; the task's Celery result
+  (`celery-task-meta-<id>`) stays until it expires, so `AsyncResult` still
+  sees it.
 - **Redis.** Each web process connects once, on first use (again after a
   fork), with one connection for reading the queues (`LLEN`/`LRANGE` only:
-  the dashboard can't take a message), one for the task records and one for
-  the result backend. Its only writes are those PENDING records and trimming
+  the dashboard can't take a message), one for the task records and workers,
+  one for publishing retries and one for the result backend. Besides retry
+  and delete, its only writes are those PENDING records and trimming
   expired entries from the `burmese:tasks:<BUCKET>` indexes it reads.
 
 ## Startup and failures

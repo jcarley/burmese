@@ -67,6 +67,14 @@ pub trait Broker: Send + Sync {
     async fn restore_visible(&self) -> Result<usize, BrokerError>;
 }
 
+/// The producer side of the broker.
+#[async_trait]
+pub trait Publisher: Send + Sync {
+    /// Publish `payload` (a whole envelope: body, headers, properties) onto
+    /// `queue`, as a Celery producer does, honouring `properties.priority`.
+    async fn publish(&self, queue: &str, payload: &Value) -> Result<(), BrokerError>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreOutcome {
     Stored,
@@ -110,6 +118,8 @@ pub struct TaskEvent {
     pub result_repr: Option<String>,
     pub exception: Option<ExceptionInfo>,
     pub traceback: Option<String>,
+    /// Failed: the message as received, kept so the dashboard can retry it.
+    pub envelope: Option<Value>,
 }
 
 /// Longest args, kwargs and result repr stored in a task record.
@@ -137,6 +147,7 @@ impl TaskEvent {
             result_repr: None,
             exception: None,
             traceback: None,
+            envelope: None,
         }
     }
 
@@ -180,6 +191,8 @@ pub struct TaskRecord {
     pub result_repr: Option<String>,
     pub exception: Option<ExceptionInfo>,
     pub traceback: Option<String>,
+    /// The failed message is stored, so [`TaskStateStore::claim_retry`] can take it.
+    pub has_envelope: bool,
 }
 
 impl TaskRecord {
@@ -201,6 +214,64 @@ pub trait TaskStateStore: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<(usize, Vec<TaskRecord>), StoreError>;
+    /// Atomically move a FAILURE record that has a stored envelope to PENDING
+    /// and hand back what to publish; `None` for any other record, so of two
+    /// concurrent claims only one wins. Keeps the failure details for
+    /// [`TaskStateStore::unclaim_retry`].
+    async fn claim_retry(&self, task_id: &str) -> Result<Option<RetryClaim>, StoreError>;
+    /// Undo a claim whose publish failed: back to FAILURE.
+    async fn unclaim_retry(&self, task_id: &str) -> Result<(), StoreError>;
+    /// Remove the record; false if there was none.
+    async fn delete(&self, task_id: &str) -> Result<bool, StoreError>;
+}
+
+/// A failed task claimed for retry: its queue and the envelope it failed with.
+#[derive(Debug, Clone)]
+pub struct RetryClaim {
+    pub queue: String,
+    pub envelope: Value,
+}
+
+/// Publish a failed task's message again (the dashboard's retry). Claim first,
+/// then publish: a crash in between leaves a PENDING record and no message,
+/// never two messages. False if the record was not retryable.
+pub async fn retry_failed(
+    store: &dyn TaskStateStore,
+    publisher: &dyn Publisher,
+    task_id: &str,
+) -> Result<bool, StoreError> {
+    let Some(claim) = store.claim_retry(task_id).await? else {
+        return Ok(false);
+    };
+    let payload = crate::protocol::retry_payload(&claim.envelope);
+    if let Err(e) = publisher.publish(&claim.queue, &payload).await {
+        store.unclaim_retry(task_id).await?;
+        return Err(StoreError::Message(e.to_string()));
+    }
+    Ok(true)
+}
+
+/// A live worker, as its heartbeat last described it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerInfo {
+    pub hostname: String,
+    pub pid: u32,
+    pub concurrency: usize,
+    pub processes: usize,
+    pub threads: usize,
+    pub queues: Vec<String>,
+    pub started_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// Workers announce themselves here; a worker whose heartbeat is older than
+/// its `ttl` is gone.
+#[async_trait]
+pub trait WorkerRegistry: Send + Sync {
+    async fn heartbeat(&self, worker: &WorkerInfo, ttl: Duration) -> Result<(), StoreError>;
+    async fn deregister(&self, hostname: &str) -> Result<(), StoreError>;
+    /// The live workers, by hostname.
+    async fn workers(&self) -> Result<Vec<WorkerInfo>, StoreError>;
 }
 
 /// A message waiting in a queue.
@@ -223,4 +294,6 @@ pub trait QueueReader: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<(usize, Vec<QueuedMessage>), BrokerError>;
+    /// The number of messages waiting in each of `queues`, every priority included.
+    async fn lengths(&self, queues: &[String]) -> Result<Vec<usize>, BrokerError>;
 }

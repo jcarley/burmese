@@ -148,6 +148,7 @@ async fn state_record_survives_a_stall() {
         result_repr: None,
         exception: None,
         traceback: None,
+        envelope: None,
     };
     store
         .record(&ev)

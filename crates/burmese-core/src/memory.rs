@@ -118,6 +118,15 @@ impl Broker for MemoryBroker {
     }
 }
 
+#[async_trait]
+impl Publisher for MemoryBroker {
+    async fn publish(&self, queue: &str, payload: &Value) -> Result<(), BrokerError> {
+        let bytes = serde_json::to_vec(payload).map_err(|e| BrokerError::Message(e.to_string()))?;
+        self.push(queue, &bytes);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryBackend {
     metas: Mutex<HashMap<String, ResultMeta>>,
@@ -157,6 +166,8 @@ type Records = (HashMap<String, (u64, TaskRecord)>, u64);
 #[derive(Default)]
 pub struct MemoryStateStore {
     records: Mutex<Records>,
+    /// The stored envelope of each record that has one.
+    envelopes: Mutex<HashMap<String, Value>>,
 }
 
 impl MemoryStateStore {
@@ -193,6 +204,7 @@ impl TaskStateStore for MemoryStateStore {
                     result_repr: None,
                     exception: None,
                     traceback: None,
+                    has_envelope: false,
                 },
             )
         });
@@ -214,6 +226,7 @@ impl TaskStateStore for MemoryStateStore {
                 r.queue = e.queue.clone().or(r.queue.take());
                 r.args_repr = e.args_repr.clone().or(r.args_repr.take());
                 r.kwargs_repr = e.kwargs_repr.clone().or(r.kwargs_repr.take());
+                r.worker = e.worker.clone().or(r.worker.take());
                 // Never move retries backwards: history is kept across a retry's re-receive.
                 if let Some(n) = e.retries {
                     r.retries = r.retries.max(n);
@@ -245,6 +258,12 @@ impl TaskStateStore for MemoryStateStore {
                 r.result_repr = e.result_repr.clone();
                 r.exception = e.exception.clone();
                 r.traceback = e.traceback.clone();
+                r.has_envelope = e.envelope.is_some();
+                let mut envs = self.envelopes.lock().unwrap();
+                match &e.envelope {
+                    Some(v) => envs.insert(e.task_id.clone(), v.clone()),
+                    None => envs.remove(&e.task_id),
+                };
                 if e.kind == TaskEventKind::Retried {
                     // Order-independent (R14): attempt n failing means at least
                     // n + 1 retries, even if the retry copy was received first.
@@ -289,6 +308,39 @@ impl TaskStateStore for MemoryStateStore {
             .collect();
         Ok((hits.len(), page))
     }
+
+    async fn claim_retry(&self, task_id: &str) -> Result<Option<RetryClaim>, StoreError> {
+        let mut guard = self.records.lock().unwrap();
+        let (recs, seq) = &mut *guard;
+        let Some((at, r)) = recs.get_mut(task_id) else {
+            return Ok(None);
+        };
+        let envelope = self.envelopes.lock().unwrap().get(task_id).cloned();
+        let (TaskState::Failure, Some(envelope)) = (r.state, envelope) else {
+            return Ok(None);
+        };
+        *seq += 1;
+        *at = *seq;
+        r.state = TaskState::Pending;
+        let queue = r.queue.clone().unwrap_or_default();
+        Ok(Some(RetryClaim { queue, envelope }))
+    }
+
+    async fn unclaim_retry(&self, task_id: &str) -> Result<(), StoreError> {
+        let mut guard = self.records.lock().unwrap();
+        if let Some((_, r)) = guard.0.get_mut(task_id)
+            && r.state == TaskState::Pending
+            && r.has_envelope
+        {
+            r.state = TaskState::Failure;
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, task_id: &str) -> Result<bool, StoreError> {
+        self.envelopes.lock().unwrap().remove(task_id);
+        Ok(self.records.lock().unwrap().0.remove(task_id).is_some())
+    }
 }
 
 #[cfg(test)]
@@ -317,6 +369,7 @@ mod tests {
             result_repr: None,
             exception: None,
             traceback: None,
+            envelope: None,
         }
     }
 
@@ -539,5 +592,57 @@ mod tests {
             ids(s.list(None, 1, 2).await.unwrap()),
             (5, vec!["done".into(), "run".into()])
         );
+    }
+
+    async fn failed_with_envelope(s: &MemoryStateStore, id: &str) {
+        s.record(&ev(id, TaskEventKind::Received)).await.unwrap();
+        let failed = TaskEvent {
+            envelope: Some(serde_json::from_slice(ADD).unwrap()),
+            ..ev(id, TaskEventKind::Failed)
+        };
+        s.record(&failed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_failed_publishes_once_and_leaves_failure() {
+        let (s, b) = (MemoryStateStore::new(), MemoryBroker::new());
+        failed_with_envelope(&s, "a").await;
+        assert!(s.get("a").await.unwrap().unwrap().has_envelope);
+        assert!(retry_failed(&s, &b, "a").await.unwrap());
+        assert!(!retry_failed(&s, &b, "a").await.unwrap(), "double click");
+        assert_eq!(b.queue_len("celery"), 1);
+        assert_eq!(s.get("a").await.unwrap().unwrap().state, TaskState::Pending);
+        // Not retryable: unknown id, or a failure with no stored message.
+        s.record(&ev("bare", TaskEventKind::Failed)).await.unwrap();
+        assert!(!retry_failed(&s, &b, "bare").await.unwrap());
+        assert!(!retry_failed(&s, &b, "nope").await.unwrap());
+        // A later attempt that succeeds drops the stored message.
+        s.record(&ev("a", TaskEventKind::Succeeded)).await.unwrap();
+        assert!(!s.get("a").await.unwrap().unwrap().has_envelope);
+    }
+
+    struct DownPublisher;
+    #[async_trait]
+    impl Publisher for DownPublisher {
+        async fn publish(&self, _: &str, _: &Value) -> Result<(), BrokerError> {
+            Err(BrokerError::Message("down".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_failed_unclaims_when_publish_fails() {
+        let s = MemoryStateStore::new();
+        failed_with_envelope(&s, "a").await;
+        assert!(retry_failed(&s, &DownPublisher, "a").await.is_err());
+        assert_eq!(s.get("a").await.unwrap().unwrap().state, TaskState::Failure);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_record() {
+        let s = MemoryStateStore::new();
+        failed_with_envelope(&s, "a").await;
+        assert!(s.delete("a").await.unwrap());
+        assert!(!s.delete("a").await.unwrap());
+        assert!(s.get("a").await.unwrap().is_none());
     }
 }

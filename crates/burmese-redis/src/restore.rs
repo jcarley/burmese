@@ -67,7 +67,7 @@ impl std::fmt::Display for RestoreError {
 
 /// kombu `_get_message_priority(payload, reverse=False)`: `int(properties.priority)`
 /// clamped to `[0, 9]`, or 0 when missing or not an integer.
-fn message_priority(payload: &Value) -> u8 {
+pub(crate) fn message_priority(payload: &Value) -> u8 {
     let p = &payload["properties"]["priority"];
     let pri = match p {
         // Python `int(True)` is 1.

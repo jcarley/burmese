@@ -2,18 +2,24 @@
 //!
 //! Hash `burmese:task:<id>` holds the record, zset `burmese:tasks` indexes task ids
 //! by last-update epoch ms, and zset `burmese:tasks:<BUCKET>` the ids in each
-//! [`TaskBucket`] the same way, for the dashboard's filters. The merge runs in one Lua script so concurrent workers
+//! [`TaskBucket`] the same way, for the dashboard's filters. String
+//! `burmese:worker:<hostname>` (with a TTL) holds a live worker's heartbeat and
+//! set `burmese:workers` names them. The merge runs in one Lua script so concurrent workers
 //! recording the same id cannot interleave a read-modify-write. The merge rules
 //! mirror `burmese_core::memory::MemoryStateStore`.
 use crate::RedisConfig;
 use async_trait::async_trait;
 use burmese_core::result::ExceptionInfo;
 use burmese_core::state::{TaskBucket, TaskState};
-use burmese_core::traits::{StoreError, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore};
+use burmese_core::traits::{
+    RetryClaim, StoreError, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore, WorkerInfo,
+    WorkerRegistry,
+};
 use chrono::{DateTime, SecondsFormat, Utc};
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::time::Duration;
 
 const TASKS_INDEX: &str = "burmese:tasks";
 
@@ -65,6 +71,7 @@ elseif kind == 'received' then
   keep_or_set('queue', ev.queue)
   keep_or_set('args_repr', ev.args_repr)
   keep_or_set('kwargs_repr', ev.kwargs_repr)
+  keep_or_set('worker', ev.worker)
   if has(ev.retries) then
     local cur = tonumber(redis.call('HGET', h, 'retries')) or 0
     if ev.retries > cur then redis.call('HSET', h, 'retries', ev.retries) end
@@ -84,6 +91,7 @@ else
   set_or_clear('result_repr', ev.result_repr)
   set_or_clear('exception', ev.exception)
   set_or_clear('traceback', ev.traceback)
+  set_or_clear('envelope', ev.envelope)
   if kind == 'retried' then
     -- Order-independent (R14): retries = max(existing, event.retries + 1).
     if has(ev.retries) then
@@ -107,10 +115,33 @@ end
 return 1
 "#;
 
+/// Move a record that has a stored envelope from state/bucket ARGV[3] to
+/// ARGV[4] (FAILURE <-> PENDING: the state and bucket names are the same);
+/// returns `[queue, envelope]`, or nil if the record is not in ARGV[3].
+/// KEYS[1] = record hash, KEYS[2] = index zset. ARGV: [1] task id, [2] now ms.
+const MOVE: &str = r#"
+local h = KEYS[1]
+if redis.call('HGET', h, 'state') ~= ARGV[3] or redis.call('HEXISTS', h, 'envelope') == 0 then
+  return false
+end
+redis.call('HSET', h, 'state', ARGV[4])
+redis.call('ZREM', KEYS[2] .. ':' .. ARGV[3], ARGV[1])
+redis.call('ZADD', KEYS[2] .. ':' .. ARGV[4], ARGV[2], ARGV[1])
+redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+return redis.call('HMGET', h, 'queue', 'envelope')
+"#;
+
+const WORKERS: &str = "burmese:workers";
+
+fn worker_key(hostname: &str) -> String {
+    format!("burmese:worker:{hostname}")
+}
+
 pub struct RedisStateStore {
     cfg: RedisConfig,
     conn: ConnectionManager,
     script: redis::Script,
+    move_script: redis::Script,
 }
 
 fn redis_err(e: redis::RedisError) -> StoreError {
@@ -178,7 +209,28 @@ impl RedisStateStore {
             cfg,
             conn,
             script: redis::Script::new(MERGE),
+            move_script: redis::Script::new(MOVE),
         })
+    }
+
+    /// Run [`MOVE`] for `task_id` from bucket `from` to `to`.
+    async fn move_record(
+        &self,
+        task_id: &str,
+        from: TaskBucket,
+        to: TaskBucket,
+    ) -> Result<Option<(Option<String>, Option<String>)>, StoreError> {
+        let mut conn = self.conn.clone();
+        self.move_script
+            .key(record_key(task_id))
+            .key(TASKS_INDEX)
+            .arg(task_id)
+            .arg(Utc::now().timestamp_millis())
+            .arg(from.as_str())
+            .arg(to.as_str())
+            .invoke_async(&mut conn)
+            .await
+            .map_err(redis_err)
     }
 }
 
@@ -198,6 +250,7 @@ impl TaskStateStore for RedisStateStore {
             "result_repr": e.result_repr,
             "exception": e.exception.as_ref().map(|x| x.to_json().to_string()),
             "traceback": e.traceback,
+            "envelope": e.envelope.as_ref().map(Value::to_string),
         });
         let ttl_secs = self.ttl_secs();
         let now_ms = Utc::now().timestamp_millis();
@@ -246,12 +299,7 @@ impl TaskStateStore for RedisStateStore {
         if limit == 0 || ids.is_empty() {
             return Ok((total, vec![]));
         }
-        let mut pipe = redis::pipe();
-        for id in &ids {
-            pipe.cmd("HGETALL").arg(record_key(id));
-        }
-        let hashes: Vec<HashMap<String, String>> =
-            pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        let hashes = read_records(&mut conn, &ids).await?;
         let mut records = Vec::with_capacity(ids.len());
         for (id, f) in ids.iter().zip(&hashes) {
             match parse_record(id, f) {
@@ -266,13 +314,202 @@ impl TaskStateStore for RedisStateStore {
 
     async fn get(&self, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
         let mut conn = self.conn.clone();
-        let f: HashMap<String, String> = redis::cmd("HGETALL")
-            .arg(record_key(task_id))
+        let mut hashes = read_records(&mut conn, &[task_id.to_string()]).await?;
+        parse_record(task_id, &hashes.remove(0))
+    }
+
+    async fn claim_retry(&self, task_id: &str) -> Result<Option<RetryClaim>, StoreError> {
+        let Some((queue, envelope)) = self
+            .move_record(task_id, TaskBucket::Failure, TaskBucket::Pending)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let envelope = serde_json::from_str(envelope.as_deref().unwrap_or_default())
+            .map_err(|e| StoreError::Message(format!("corrupt envelope of {task_id}: {e}")))?;
+        Ok(Some(RetryClaim {
+            queue: queue.unwrap_or_default(),
+            envelope,
+        }))
+    }
+
+    async fn unclaim_retry(&self, task_id: &str) -> Result<(), StoreError> {
+        self.move_record(task_id, TaskBucket::Pending, TaskBucket::Failure)
+            .await?;
+        Ok(())
+    }
+
+    async fn delete(&self, task_id: &str) -> Result<bool, StoreError> {
+        let mut conn = self.conn.clone();
+        let mut pipe = redis::pipe();
+        pipe.atomic().cmd("DEL").arg(record_key(task_id));
+        pipe.cmd("ZREM").arg(TASKS_INDEX).arg(task_id).ignore();
+        for b in TaskBucket::ALL {
+            pipe.cmd("ZREM").arg(bucket_key(b)).arg(task_id).ignore();
+        }
+        let (deleted,): (usize,) = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        Ok(deleted > 0)
+    }
+}
+
+#[async_trait]
+impl WorkerRegistry for RedisStateStore {
+    async fn heartbeat(&self, w: &WorkerInfo, ttl: Duration) -> Result<(), StoreError> {
+        let info = json!({
+            "hostname": w.hostname,
+            "pid": w.pid,
+            "concurrency": w.concurrency,
+            "processes": w.processes,
+            "threads": w.threads,
+            "queues": w.queues,
+            "started_at": fmt_time(w.started_at),
+            "last_seen": fmt_time(w.last_seen),
+        });
+        let mut conn = self.conn.clone();
+        redis::pipe()
+            .atomic()
+            .cmd("SET")
+            .arg(worker_key(&w.hostname))
+            .arg(info.to_string())
+            .arg("EX")
+            .arg(ttl.as_secs().max(1))
+            .ignore()
+            .cmd("SADD")
+            .arg(WORKERS)
+            .arg(&w.hostname)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
+    }
+
+    async fn deregister(&self, hostname: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.clone();
+        redis::pipe()
+            .atomic()
+            .cmd("DEL")
+            .arg(worker_key(hostname))
+            .ignore()
+            .cmd("SREM")
+            .arg(WORKERS)
+            .arg(hostname)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(redis_err)
+    }
+
+    async fn workers(&self) -> Result<Vec<WorkerInfo>, StoreError> {
+        let mut conn = self.conn.clone();
+        let mut names: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(WORKERS)
             .query_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        parse_record(task_id, &f)
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        names.sort();
+        let keys: Vec<String> = names.iter().map(|h| worker_key(h)).collect();
+        let infos: Vec<Option<String>> = redis::cmd("MGET")
+            .arg(&keys)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        let mut live = Vec::new();
+        let mut gone = Vec::new();
+        for (name, info) in names.iter().zip(infos) {
+            match info.as_deref().map(parse_worker) {
+                Some(Some(w)) => live.push(w),
+                Some(None) => tracing::warn!("worker record {name} skipped: corrupt"),
+                // Its heartbeat expired: the worker died without deregistering.
+                None => gone.push(name),
+            }
+        }
+        if !gone.is_empty() {
+            let _: Result<(), _> = redis::cmd("SREM")
+                .arg(WORKERS)
+                .arg(&gone)
+                .query_async(&mut conn)
+                .await;
+        }
+        Ok(live)
     }
+}
+
+fn parse_worker(raw: &str) -> Option<WorkerInfo> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let n = |k: &str| v[k].as_u64();
+    let t = |k: &str| {
+        DateTime::parse_from_rfc3339(v[k].as_str()?)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    };
+    Some(WorkerInfo {
+        hostname: v["hostname"].as_str()?.into(),
+        pid: u32::try_from(n("pid")?).ok()?,
+        concurrency: n("concurrency")? as usize,
+        processes: n("processes")? as usize,
+        threads: n("threads")? as usize,
+        queues: v["queues"]
+            .as_array()?
+            .iter()
+            .filter_map(|q| q.as_str().map(String::from))
+            .collect(),
+        started_at: t("started_at")?,
+        last_seen: t("last_seen")?,
+    })
+}
+
+/// Every record field but `envelope`, which can be as big as the task's
+/// arguments: records are read without it, and only whether it is there.
+const RECORD_FIELDS: [&str; 15] = [
+    "task_id",
+    "state",
+    "name",
+    "queue",
+    "worker",
+    "args_repr",
+    "kwargs_repr",
+    "retries",
+    "eta",
+    "received_at",
+    "started_at",
+    "finished_at",
+    "result_repr",
+    "exception",
+    "traceback",
+];
+
+/// The fields of each of `ids`' records (empty for a missing one), with an
+/// empty `envelope` entry standing in for a stored envelope.
+async fn read_records(
+    conn: &mut ConnectionManager,
+    ids: &[String],
+) -> Result<Vec<HashMap<String, String>>, StoreError> {
+    let mut pipe = redis::pipe();
+    for id in ids {
+        pipe.cmd("HMGET")
+            .arg(record_key(id))
+            .arg(&RECORD_FIELDS[..]);
+        pipe.cmd("HEXISTS").arg(record_key(id)).arg("envelope");
+    }
+    let replies: Vec<(Vec<Option<String>>, bool)> =
+        pipe.query_async(conn).await.map_err(redis_err)?;
+    Ok(replies
+        .into_iter()
+        .map(|(values, has_envelope)| {
+            let mut f: HashMap<String, String> = RECORD_FIELDS
+                .iter()
+                .zip(values)
+                .filter_map(|(k, v)| Some(((*k).to_string(), v?)))
+                .collect();
+            if has_envelope && !f.is_empty() {
+                f.insert("envelope".into(), String::new());
+            }
+            f
+        })
+        .collect())
 }
 
 fn bucket_key(b: TaskBucket) -> String {
@@ -320,6 +557,7 @@ fn parse_record(
         result_repr: text("result_repr"),
         exception: f.get("exception").map(|s| parse_exception(s)).transpose()?,
         traceback: text("traceback"),
+        has_envelope: f.contains_key("envelope"),
     }))
 }
 

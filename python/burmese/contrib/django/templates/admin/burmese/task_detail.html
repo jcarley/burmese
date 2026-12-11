@@ -2,6 +2,7 @@
 {% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; <a href="{% url 'admin:burmese_task_changelist' %}">Tasks</a> &rsaquo; {{ title }}</div>{% endblock %}
 {% block content %}
 <div id="content-main">
+  {% include "admin/burmese/_nav.html" %}
   {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
   {% if task %}
   <table>
@@ -13,7 +14,7 @@
       <tr><th scope="row">Args</th><td><code>{{ task.args_repr|default:"" }}</code></td></tr>
       <tr><th scope="row">Kwargs</th><td><code>{{ task.kwargs_repr|default:"" }}</code></td></tr>
       <tr><th scope="row">Retries</th><td>{{ task.retries }}</td></tr>
-      <tr><th scope="row">Worker</th><td>{{ task.worker|default:"" }}</td></tr>
+      <tr><th scope="row">Worker</th><td>{{ task.worker|default:"" }}{% if task.worker_gone %} <strong>(worker gone)</strong>{% endif %}</td></tr>
       <tr><th scope="row">ETA</th><td>{{ task.eta|default:"" }}</td></tr>
       <tr><th scope="row">Received</th><td>{{ task.received_at|default:"" }}</td></tr>
       <tr><th scope="row">Started</th><td>{{ task.started_at|default:"" }}</td></tr>
@@ -22,6 +23,7 @@
       {% if task.exception %}<tr><th scope="row">Exception</th><td><code>{{ task.exception }}</code></td></tr>{% endif %}
     </tbody>
   </table>
+  {% if can_change and task.bucket == "FAILURE" %}<p>{% include "admin/burmese/_actions.html" %}</p>{% endif %}
   {% if task.traceback %}<h2>Traceback</h2><pre>{{ task.traceback }}</pre>{% endif %}
   {% endif %}
 </div>

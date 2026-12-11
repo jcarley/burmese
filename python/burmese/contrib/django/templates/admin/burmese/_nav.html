@@ -1,0 +1,7 @@
+<nav aria-label="Burmese">
+  <ul class="object-tools" style="float:none; margin:0 0 1em; display:flex; gap:.4em">
+    <li><a href="{% url 'admin:burmese_task_changelist' %}"{% if nav == "tasks" %} aria-current="page" style="background:var(--selected-bg); color:var(--body-fg)"{% endif %}>Tasks</a></li>
+    <li><a href="{% url 'admin:burmese_queues' %}"{% if nav == "queues" %} aria-current="page" style="background:var(--selected-bg); color:var(--body-fg)"{% endif %}>Queues</a></li>
+    <li><a href="{% url 'admin:burmese_workers' %}"{% if nav == "workers" %} aria-current="page" style="background:var(--selected-bg); color:var(--body-fg)"{% endif %}>Workers</a></li>
+  </ul>
+</nav>

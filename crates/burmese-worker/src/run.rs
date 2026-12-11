@@ -21,7 +21,7 @@ use crate::error::WorkerError;
 use crate::pool::{Executor, ProcessPool};
 use crate::sizing::MemoryLimit;
 use burmese_core::disabled::DisabledBackend;
-use burmese_core::traits::{Broker, ResultBackend, TaskStateStore};
+use burmese_core::traits::{Broker, ResultBackend, TaskStateStore, WorkerInfo, WorkerRegistry};
 use burmese_redis::{RedisBroker, RedisResultBackend, RedisStateStore};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +37,12 @@ const POOL_SHUTDOWN: Duration = Duration::from_secs(30);
 const POOL_SHUTDOWN_HARD: Duration = Duration::from_secs(45);
 /// How long the runtime waits for stray tasks once `run` is done.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
+/// How often the worker refreshes its registry record, and how long the record
+/// outlives a worker that stopped refreshing it (killed, or cut off).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const HEARTBEAT_TTL: Duration = Duration::from_secs(60);
+/// Bound on removing the registry record at shutdown.
+const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs a worker until it is told to stop by SIGINT/SIGTERM.
 pub fn run(cfg: WorkerConfig) -> Result<(), WorkerError> {
@@ -81,6 +87,7 @@ struct Started {
     broker: Arc<dyn Broker>,
     backend: Arc<dyn ResultBackend>,
     store: Arc<dyn TaskStateStore>,
+    registry: Arc<dyn WorkerRegistry>,
     pool: Arc<ProcessPool>,
 }
 
@@ -138,11 +145,13 @@ async fn start(cfg: &WorkerConfig) -> Result<Started, WorkerError> {
     let store = RedisStateStore::connect(cfg.redis.clone())
         .await
         .map_err(|e| WorkerError::Other(format!("could not connect to the broker: {e}")))?;
+    let store = Arc::new(store);
     let pool = ProcessPool::start(cfg).await?;
     Ok(Started {
         broker: Arc::new(broker),
         backend,
-        store: Arc::new(store),
+        store: store.clone(),
+        registry: store,
         pool: Arc::new(pool),
     })
 }
@@ -197,6 +206,45 @@ fn on_signal(name: &str, token: &CancellationToken, pool: &ProcessPool, cold: &m
     }
 }
 
+/// Refresh `info` in the registry every [`HEARTBEAT_INTERVAL`] until `stop`,
+/// then remove it. Registry errors are logged, never fatal.
+async fn heartbeat(
+    registry: Arc<dyn WorkerRegistry>,
+    mut info: WorkerInfo,
+    stop: CancellationToken,
+) {
+    loop {
+        info.last_seen = chrono::Utc::now();
+        if let Err(e) = registry.heartbeat(&info, HEARTBEAT_TTL).await {
+            tracing::warn!("worker heartbeat not recorded: {e}");
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
+        }
+    }
+    match tokio::time::timeout(DEREGISTER_TIMEOUT, registry.deregister(&info.hostname)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("worker record not removed: {e}"),
+        Err(_) => tracing::warn!("worker record not removed: timed out"),
+    }
+}
+
+fn worker_info(cfg: &WorkerConfig) -> WorkerInfo {
+    let now = chrono::Utc::now();
+    WorkerInfo {
+        hostname: cfg.hostname.clone(),
+        // The CLI re-execs into the supervisor, so this is the pid the user started.
+        pid: std::process::id(),
+        concurrency: cfg.sizing.concurrency,
+        processes: cfg.sizing.processes,
+        threads: cfg.sizing.threads,
+        queues: cfg.queues.clone(),
+        started_at: now,
+        last_seen: now,
+    }
+}
+
 async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
     // Installed first, so a signal at any point from here on is ours.
     let mut signals = Signals::new()?;
@@ -213,6 +261,7 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
         broker,
         backend,
         store,
+        registry,
         pool,
     } = started;
 
@@ -222,6 +271,13 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
     }
 
     let token = CancellationToken::new();
+    // Its own token: the worker stays listed while it drains after a signal.
+    let hb_stop = CancellationToken::new();
+    let hb = tokio::spawn(heartbeat(registry, worker_info(&cfg), hb_stop.clone()));
+    let stop_heartbeat = async move {
+        hb_stop.cancel();
+        let _ = hb.await;
+    };
     let executor: Arc<dyn Executor> = pool.clone();
     let consumer = Consumer::new(broker, backend, store, executor, &cfg);
     let mut cold = false;
@@ -229,11 +285,15 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
     {
         let run = consumer.run(token.clone());
         tokio::pin!(run);
-        loop {
+        let result = loop {
             tokio::select! {
-                r = &mut run => { r?; break; }
+                r = &mut run => break r,
                 name = signals.recv() => on_signal(name, &token, &pool, &mut cold),
             }
+        };
+        if let Err(e) = result {
+            stop_heartbeat.await;
+            return Err(e);
         }
     }
 
@@ -267,6 +327,7 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
         }
     }
 
+    stop_heartbeat.await;
     if cold {
         tracing::warn!(target: BANNER_TARGET, "{} stopped (cold shutdown)", cfg.hostname);
         Err(WorkerError::ColdShutdown)

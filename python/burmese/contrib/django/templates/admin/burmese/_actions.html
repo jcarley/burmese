@@ -1,0 +1,2 @@
+{% if task.retryable %}<form method="post" action="{% url 'admin:burmese_task_retry' task.task_id %}" style="display:inline">{% csrf_token %}{% if here %}<input type="hidden" name="next" value="{{ here }}">{% endif %}<input type="submit" value="Retry"></form>{% endif %}
+<form method="post" action="{% url 'admin:burmese_task_delete' task.task_id %}" style="display:inline">{% csrf_token %}{% if here %}<input type="hidden" name="next" value="{{ here }}">{% endif %}<input type="submit" value="Delete"></form>

@@ -83,3 +83,10 @@ def prepare(row: dict[str, Any]) -> dict[str, Any]:
     row["label"] = label(row)
     row["when"] = row["finished_at"] or row["started_at"] or row["received_at"] or row["eta"]
     return row
+
+
+def prepare_worker(worker: dict[str, Any]) -> dict[str, Any]:
+    """``worker`` with aware datetimes."""
+    for key in ("started_at", "last_seen"):
+        worker[key] = datetime.fromisoformat(worker[key])
+    return worker

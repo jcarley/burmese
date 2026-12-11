@@ -1,19 +1,21 @@
-//! `_native.Dashboard(config)`: read-only task queries for the Django admin.
+//! `_native.Dashboard(config)`: task, queue and worker views for the Django admin.
 //!
 //! Reads the queues through [`QueueReader`] (it can never take a message), the
-//! task records through [`TaskStateStore`] and Celery's results through
-//! [`ResultBackend`]. Its only write is the Queued record of each message it
-//! shows, so a task later run by a Celery worker can still be found.
+//! task records through [`TaskStateStore`], the workers through
+//! [`WorkerRegistry`] and Celery's results through [`ResultBackend`]. It writes
+//! the Queued record of each message it shows (so a task later run by a Celery
+//! worker can still be found), and on request retries a failed task (through
+//! [`Publisher`]) or deletes a record.
 use crate::convert::value_to_py;
 use crate::worker::redis_settings;
 use burmese_core::protocol::TaskMessage;
 use burmese_core::result::ResultMeta;
 use burmese_core::state::{TaskBucket, TaskState};
 use burmese_core::traits::{
-    QueueReader, ResultBackend, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore,
-    truncated_json,
+    Publisher, QueueReader, ResultBackend, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore,
+    WorkerInfo, WorkerRegistry, retry_failed, truncated_json,
 };
-use burmese_redis::{RedisQueueReader, RedisResultBackend, RedisStateStore};
+use burmese_redis::{RedisPublisher, RedisQueueReader, RedisResultBackend, RedisStateStore};
 use burmese_worker::WorkerConfig;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::future::join_all;
@@ -30,6 +32,7 @@ pub struct Dashboard {
     queues: Vec<String>,
     reader: RedisQueueReader,
     store: RedisStateStore,
+    publisher: RedisPublisher,
     backend: Option<RedisResultBackend>,
 }
 
@@ -63,6 +66,7 @@ fn queued_record(msg: &TaskMessage, queue: &str) -> TaskRecord {
         result_repr: None,
         exception: None,
         traceback: None,
+        has_envelope: false,
     }
 }
 
@@ -92,6 +96,8 @@ fn row(r: &TaskRecord, queued: bool, meta: Option<&ResultMeta>) -> Value {
         "result_repr": r.result_repr,
         "exception": exception.as_ref().map(|(t, m)| format!("{t}: {}", messages(m))),
         "traceback": r.traceback,
+        "retryable": r.state == TaskState::Failure && r.has_envelope,
+        "worker_gone": false,
     });
     if let Some(m) = meta {
         v["celery_worker"] = json!(true);
@@ -106,6 +112,19 @@ fn row(r: &TaskRecord, queued: bool, meta: Option<&ResultMeta>) -> Value {
         }
     }
     v
+}
+
+fn worker_row(w: &WorkerInfo) -> Value {
+    json!({
+        "hostname": w.hostname,
+        "pid": w.pid,
+        "concurrency": w.concurrency,
+        "processes": w.processes,
+        "threads": w.threads,
+        "queues": w.queues,
+        "started_at": time(Some(w.started_at)),
+        "last_seen": time(Some(w.last_seen)),
+    })
 }
 
 /// `exc_message` as Python shows a one-argument exception: the bare string.
@@ -124,18 +143,75 @@ impl Dashboard {
             return None;
         }
         let backend = self.backend.as_ref()?;
-        backend.get(&r.task_id).await.ok().flatten()
+        let meta = backend.get(&r.task_id).await.ok().flatten()?;
+        // A retried failure is PENDING with its old finish time: the result
+        // from that failed run is stale, a later one (a Celery worker ran the
+        // retry) is not.
+        match (meta.date_done, r.finished_at) {
+            (Some(done), Some(finished)) if done <= finished => None,
+            _ => Some(meta),
+        }
     }
 
     /// The rows of `records`; their result lookups run together (one round
-    /// trip on the multiplexed connection, not one per row).
+    /// trip on the multiplexed connection, not one per row). Running rows
+    /// whose worker is no longer registered are flagged `worker_gone`.
     async fn rows(&self, records: &[TaskRecord]) -> Vec<Value> {
+        let running = |r: &TaskRecord| {
+            r.worker.is_some() && matches!(r.state, TaskState::Received | TaskState::Started)
+        };
+        let live: Option<Vec<String>> = if records.iter().any(running) {
+            match self.store.workers().await {
+                Ok(ws) => Some(ws.into_iter().map(|w| w.hostname).collect()),
+                Err(e) => {
+                    tracing::warn!("listing workers failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let metas = join_all(records.iter().map(|r| self.celery_result(r))).await;
         records
             .iter()
             .zip(&metas)
-            .map(|(r, m)| row(r, false, m.as_ref()))
+            .map(|(r, m)| {
+                let mut v = row(r, false, m.as_ref());
+                if let (Some(live), Some(w)) = (&live, &r.worker)
+                    && running(r)
+                {
+                    v["worker_gone"] = json!(!live.contains(w));
+                }
+                v
+            })
             .collect()
+    }
+
+    async fn queues_async(&self) -> Result<Value, String> {
+        let workers = self.store.workers().await.map_err(|e| e.to_string())?;
+        let mut names = self.queues.clone();
+        let mut extra: Vec<&String> = workers
+            .iter()
+            .flat_map(|w| &w.queues)
+            .filter(|q| !names.contains(q))
+            .collect();
+        extra.sort();
+        extra.dedup();
+        names.extend(extra.into_iter().cloned());
+        let lengths = self
+            .reader
+            .lengths(&names)
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<Value> = names
+            .iter()
+            .zip(lengths)
+            .map(|(q, n)| {
+                let consumers = workers.iter().filter(|w| w.queues.contains(q)).count();
+                json!({ "name": q, "length": n, "workers": consumers })
+            })
+            .collect();
+        Ok(Value::Array(rows))
     }
 
     async fn tasks_async(
@@ -228,13 +304,16 @@ impl Dashboard {
             .map_err(runtime_err)?;
         let backend_cfg = cfg.result_backend_config();
         let redis = cfg.redis.clone();
-        let (reader, store, backend) = py
+        let (reader, store, publisher, backend) = py
             .detach(|| {
                 rt.block_on(async {
                     let reader = RedisQueueReader::connect(redis.clone())
                         .await
                         .map_err(|e| e.to_string())?;
-                    let store = RedisStateStore::connect(redis)
+                    let store = RedisStateStore::connect(redis.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let publisher = RedisPublisher::connect(redis)
                         .await
                         .map_err(|e| e.to_string())?;
                     let backend = match backend_cfg {
@@ -245,7 +324,7 @@ impl Dashboard {
                         ),
                         None => None,
                     };
-                    Ok::<_, String>((reader, store, backend))
+                    Ok::<_, String>((reader, store, publisher, backend))
                 })
             })
             .map_err(runtime_err)?;
@@ -254,6 +333,7 @@ impl Dashboard {
             queues: cfg.queues,
             reader,
             store,
+            publisher,
             backend,
         })
     }
@@ -282,6 +362,37 @@ impl Dashboard {
             .block_on(py, self.task_async(task_id))
             .map_err(runtime_err)?;
         value_to_py(py, &v)
+    }
+
+    /// `[{"name", "length", "workers"}, ...]`: the configured queues, then any
+    /// other queue a live worker consumes; `length` counts every priority.
+    fn queues(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let v = self
+            .block_on(py, self.queues_async())
+            .map_err(runtime_err)?;
+        value_to_py(py, &v)
+    }
+
+    /// The live workers, by hostname, as their heartbeats describe them.
+    fn workers(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let ws = self
+            .block_on(py, self.store.workers())
+            .map_err(runtime_err)?;
+        value_to_py(py, &Value::Array(ws.iter().map(worker_row).collect()))
+    }
+
+    /// Publish a failed task's message again; false if it isn't retryable
+    /// (not failed, no stored message, or already retried).
+    fn retry(&self, py: Python<'_>, task_id: &str) -> PyResult<bool> {
+        let publisher: &dyn Publisher = &self.publisher;
+        self.block_on(py, retry_failed(&self.store, publisher, task_id))
+            .map_err(runtime_err)
+    }
+
+    /// Remove the task's record (never its Celery result); false if there was none.
+    fn delete(&self, py: Python<'_>, task_id: &str) -> PyResult<bool> {
+        self.block_on(py, self.store.delete(task_id))
+            .map_err(runtime_err)
     }
 }
 

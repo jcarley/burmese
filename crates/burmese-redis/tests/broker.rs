@@ -453,3 +453,32 @@ async fn queue_reader_pages_across_priority_lists_without_consuming() {
     let left: usize = c.llen("q").await.unwrap();
     assert_eq!(left, 2);
 }
+
+#[tokio::test]
+async fn publisher_pushes_like_a_producer_and_lengths_count_every_priority() {
+    use burmese_core::traits::{Broker, Publisher, QueueReader};
+    use burmese_redis::{RedisPublisher, RedisQueueReader};
+    let (_g, broker, mut c) = setup().await;
+    let cfg = RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    };
+    let publisher = RedisPublisher::connect(cfg.clone()).await.unwrap();
+    let mut msg: serde_json::Value = serde_json::from_str(&fixture("messages/add.json")).unwrap();
+    publisher.publish("q", &msg).await.unwrap();
+    msg["properties"]["priority"] = 7.into();
+    publisher.publish("q", &msg).await.unwrap();
+    let _: () = c.lpush("other", "x").await.unwrap();
+    assert_eq!(c.llen::<_, usize>("q\x06\x166").await.unwrap(), 1);
+
+    let reader = RedisQueueReader::connect(cfg).await.unwrap();
+    let lens = reader.lengths(&qs(&["q", "other", "empty"])).await.unwrap();
+    assert_eq!(lens, [2, 1, 0]);
+
+    let d = broker
+        .receive(&qs(&["q"]), Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.message.task, "sampleapp.tasks.add");
+}

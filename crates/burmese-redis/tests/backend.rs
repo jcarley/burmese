@@ -7,7 +7,8 @@ use burmese_core::memory::MemoryStateStore;
 use burmese_core::result::{ExceptionInfo, ResultMeta};
 use burmese_core::state::{TaskBucket, TaskState};
 use burmese_core::traits::{
-    ResultBackend, StoreOutcome, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore,
+    ResultBackend, StoreOutcome, TaskEvent, TaskEventKind, TaskRecord, TaskStateStore, WorkerInfo,
+    WorkerRegistry,
 };
 use burmese_redis::{RedisConfig, RedisResultBackend, RedisStateStore};
 use chrono::{TimeZone, Utc};
@@ -238,6 +239,7 @@ fn ev(id: &str, kind: TaskEventKind) -> TaskEvent {
         result_repr: None,
         exception: None,
         traceback: None,
+        envelope: None,
     }
 }
 
@@ -408,6 +410,7 @@ async fn state_store_matches_memory_store() {
     let failed = |id: &str, n| TaskEvent {
         exception: Some(exc("ValueError", "boom")),
         traceback: Some("tb".into()),
+        envelope: Some(json!({"headers": {"id": id}, "body": "W10="})),
         ..full(id, Failed, n)
     };
     let seqs: Vec<(&str, Vec<TaskEvent>)> = vec![
@@ -585,4 +588,97 @@ async fn state_store_matches_memory_store() {
     assert_eq!((r.state, r.retries), (TaskState::Success, 1));
     assert_eq!(r.result_repr.as_deref(), Some("5"));
     assert_eq!(r.finished_at, Some(at(5)));
+}
+
+async fn bucket_has(c: &mut redis::aio::MultiplexedConnection, bucket: &str, id: &str) -> bool {
+    let score: Option<f64> = c
+        .zscore(format!("burmese:tasks:{bucket}"), id)
+        .await
+        .unwrap();
+    score.is_some()
+}
+
+#[tokio::test]
+async fn retry_claim_moves_failure_to_pending_once_and_back() {
+    let (_g, mut c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    let mem = MemoryStateStore::new();
+    let envelope = json!({"headers": {"id": "a", "timelimit": [null, null]}, "args": []});
+    for e in [
+        ev("a", TaskEventKind::Received),
+        TaskEvent {
+            envelope: Some(envelope.clone()),
+            ..ev("a", TaskEventKind::Failed)
+        },
+    ] {
+        s.record(&e).await.unwrap();
+        mem.record(&e).await.unwrap();
+    }
+    s.record(&ev("bare", TaskEventKind::Failed)).await.unwrap();
+    assert!(s.get("a").await.unwrap().unwrap().has_envelope);
+    assert!(s.claim_retry("bare").await.unwrap().is_none());
+    assert!(s.claim_retry("nope").await.unwrap().is_none());
+
+    let claim = s.claim_retry("a").await.unwrap().unwrap();
+    mem.claim_retry("a").await.unwrap();
+    // Byte-exact: empty arrays survive (cjson would turn them into {}).
+    assert_eq!(
+        (claim.queue.as_str(), &claim.envelope),
+        ("celery", &envelope)
+    );
+    assert!(s.claim_retry("a").await.unwrap().is_none(), "claimed once");
+    assert!(!bucket_has(&mut c, "FAILURE", "a").await);
+    assert!(bucket_has(&mut c, "PENDING", "a").await);
+    let (r, m) = (
+        s.get("a").await.unwrap().unwrap(),
+        mem.get("a").await.unwrap().unwrap(),
+    );
+    assert_eq!(format!("{r:?}"), format!("{m:?}"));
+    assert_eq!(r.state, TaskState::Pending);
+
+    s.unclaim_retry("a").await.unwrap();
+    assert_eq!(s.get("a").await.unwrap().unwrap().state, TaskState::Failure);
+    assert!(bucket_has(&mut c, "FAILURE", "a").await);
+    assert!(!bucket_has(&mut c, "PENDING", "a").await);
+}
+
+#[tokio::test]
+async fn delete_removes_record_and_index_entries() {
+    let (_g, mut c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    s.record(&ev("a", TaskEventKind::Failed)).await.unwrap();
+    assert!(s.delete("a").await.unwrap());
+    assert!(!s.delete("a").await.unwrap());
+    assert!(s.get("a").await.unwrap().is_none());
+    assert!(!bucket_has(&mut c, "FAILURE", "a").await);
+    let left: Option<f64> = c.zscore("burmese:tasks", "a").await.unwrap();
+    assert!(left.is_none());
+}
+
+#[tokio::test]
+async fn worker_registry_lists_live_workers() {
+    let (_g, _c) = setup().await;
+    let s = RedisStateStore::connect(cfg()).await.unwrap();
+    let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let w = |h: &str| WorkerInfo {
+        hostname: h.into(),
+        pid: 42,
+        concurrency: 16,
+        processes: 2,
+        threads: 8,
+        queues: vec!["celery".into(), "low".into()],
+        started_at: t,
+        last_seen: t,
+    };
+    let hour = Duration::from_secs(3600);
+    s.heartbeat(&w("b@h"), hour).await.unwrap();
+    s.heartbeat(&w("a@h"), hour).await.unwrap();
+    s.heartbeat(&w("dying@h"), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(s.workers().await.unwrap().len(), 3);
+    s.deregister("b@h").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // The expired heartbeat is gone, as is the deregistered worker.
+    assert_eq!(s.workers().await.unwrap(), vec![w("a@h")]);
 }

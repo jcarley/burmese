@@ -275,7 +275,10 @@ impl Inner {
     /// Steps 1–4: record, then reject unregistered/expired or hold an ETA.
     async fn accept(&self, d: Delivery) -> Accepted {
         let msg = &d.message;
-        let received = TaskEvent::from_message(msg, &d.queue, TaskEventKind::Received);
+        let received = TaskEvent {
+            worker: Some(self.hostname.clone()),
+            ..TaskEvent::from_message(msg, &d.queue, TaskEventKind::Received)
+        };
 
         if !self.executor.registered().contains(&msg.task) {
             self.record(received).await;
@@ -288,8 +291,10 @@ impl Inner {
             };
             let meta = ResultMeta::failure(msg.id.clone(), exc.clone(), None, Utc::now());
             self.store_result(msg, meta).await;
+            // Kept so the task can be retried from the dashboard once deployed.
             self.record(TaskEvent {
                 exception: Some(exc),
+                envelope: Some(d.envelope.raw.clone()),
                 ..event(msg, TaskEventKind::Failed)
             })
             .await;
@@ -350,7 +355,7 @@ impl Inner {
         let job = build_job(&d, &self.hostname);
         let this = self.clone();
         jobs.spawn(async move {
-            let msg = d.message;
+            let (msg, envelope) = (d.message, d.envelope.raw);
             if let Some(received) = received {
                 this.record(*received).await;
             }
@@ -365,11 +370,12 @@ impl Inner {
                 Ok(o) => o,
                 Err(e) => runner_lost(&msg, e),
             };
-            this.finish(&msg, outcome).await;
+            this.finish(&msg, envelope, outcome).await;
         });
     }
 
-    async fn finish(&self, msg: &TaskMessage, o: Outcome) {
+    /// `envelope`: the message as received, stored with a failure for retrying.
+    async fn finish(&self, msg: &TaskMessage, envelope: Value, o: Outcome) {
         let exc = || {
             o.exception.clone().unwrap_or_else(|| ExceptionInfo {
                 exc_type: "Exception".into(),
@@ -390,6 +396,7 @@ impl Inner {
                 TaskEvent {
                     exception: Some(exc()),
                     traceback: o.traceback.as_deref().map(record_traceback),
+                    envelope: Some(envelope),
                     ..event(msg, TaskEventKind::Failed)
                 },
             ),
@@ -847,6 +854,7 @@ mod tests {
         assert_eq!(meta.traceback.as_deref(), Some("Traceback..."));
         assert!(meta.date_done.is_some());
         let r = h.record("b").await.unwrap();
+        assert!(r.has_envelope, "kept for a dashboard retry");
         assert_eq!(r.exception.unwrap().exc_type, "RuntimeError");
         assert_eq!(h.broker.unacked_count(), 0);
         h.stop().await;
@@ -866,7 +874,8 @@ mod tests {
         assert_eq!(meta.status, TaskState::Retry);
         assert_eq!(meta.result["exc_message"], json!(["nope"]));
         assert!(meta.date_done.is_none());
-        assert_eq!(h.record("c").await.unwrap().retries, 1);
+        let r = h.record("c").await.unwrap();
+        assert_eq!((r.retries, r.has_envelope), (1, false));
         h.stop().await;
     }
 
@@ -885,6 +894,7 @@ mod tests {
             meta.result,
             json!({"exc_type": "NotRegistered", "exc_message": ["nope.missing"], "exc_module": "celery.exceptions"})
         );
+        assert!(h.record("d").await.unwrap().has_envelope);
         assert_eq!(meta.traceback, None);
         assert_eq!(h.broker.unacked_count(), 0);
         assert_eq!(h.exec.run_count(), 0);

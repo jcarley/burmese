@@ -1,0 +1,18 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; Queues</div>{% endblock %}
+{% block content %}
+<div id="content-main">
+  {% include "admin/burmese/_nav.html" %}
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+  <table>
+    <thead><tr><th scope="col">Queue</th><th scope="col">Waiting</th><th scope="col">Burmese workers</th></tr></thead>
+    <tbody>
+    {% for q in queues %}
+      <tr><td>{{ q.name }}</td><td>{{ q.length }}</td><td>{{ q.workers }}</td></tr>
+    {% empty %}
+      <tr><td colspan="3">No queues.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

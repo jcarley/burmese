@@ -3,6 +3,7 @@
 {% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; Tasks</div>{% endblock %}
 {% block content %}
 <div id="content-main">
+  {% include "admin/burmese/_nav.html" %}
   <nav aria-label="Filter tasks">
     <ul class="object-tools" style="float:none; margin:0 0 1em; display:flex; flex-wrap:wrap; gap:.4em">
     {% for name, title, url in filters %}
@@ -14,7 +15,7 @@
   {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
   <p>{{ total }} task{{ total|pluralize }}</p>
   <table style="width:100%">
-    <thead><tr><th scope="col">Task</th><th scope="col">Name</th><th scope="col">State</th><th scope="col">Queue</th><th scope="col">Args</th><th scope="col">Retries</th><th scope="col">When</th><th scope="col">Worker</th></tr></thead>
+    <thead><tr><th scope="col">Task</th><th scope="col">Name</th><th scope="col">State</th><th scope="col">Queue</th><th scope="col">Args</th><th scope="col">Retries</th><th scope="col">When</th><th scope="col">Worker</th>{% if current == "failed" and can_change %}<th scope="col">Actions</th>{% endif %}</tr></thead>
     <tbody>
     {% for t in rows %}
       <tr>
@@ -25,10 +26,11 @@
         <td><code>{{ t.args_repr|default:"" }}</code></td>
         <td>{{ t.retries }}</td>
         <td>{% if t.when %}<time datetime="{{ t.when|date:'c' }}">{{ t.when }}</time>{% endif %}</td>
-        <td>{{ t.worker|default:"" }}</td>
+        <td>{{ t.worker|default:"" }}{% if t.worker_gone %} <strong>(worker gone)</strong>{% endif %}</td>
+        {% if current == "failed" and can_change %}<td>{% include "admin/burmese/_actions.html" with task=t %}</td>{% endif %}
       </tr>
     {% empty %}
-      <tr><td colspan="8">No tasks.</td></tr>
+      <tr><td colspan="9">No tasks.</td></tr>
     {% endfor %}
     </tbody>
   </table>

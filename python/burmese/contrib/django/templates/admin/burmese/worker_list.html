@@ -1,0 +1,27 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Home</a> &rsaquo; Burmese &rsaquo; Workers</div>{% endblock %}
+{% block content %}
+<div id="content-main">
+  {% include "admin/burmese/_nav.html" %}
+  {% if error %}<p class="errornote">{{ error }}</p>{% endif %}
+  <p>{{ workers|length }} worker{{ workers|length|pluralize }}</p>
+  <table>
+    <thead><tr><th scope="col">Hostname</th><th scope="col">PID</th><th scope="col">Concurrency</th><th scope="col">Queues</th><th scope="col">Started</th><th scope="col">Last seen</th></tr></thead>
+    <tbody>
+    {% for w in workers %}
+      <tr>
+        <td>{{ w.hostname }}</td>
+        <td>{{ w.pid }}</td>
+        <td>{{ w.concurrency }} ({{ w.processes }} × {{ w.threads }})</td>
+        <td>{{ w.queues|join:", " }}</td>
+        <td><time datetime="{{ w.started_at|date:'c' }}">{{ w.started_at }}</time></td>
+        <td><time datetime="{{ w.last_seen|date:'c' }}">{{ w.last_seen }}</time></td>
+      </tr>
+    {% empty %}
+      <tr><td colspan="6">No Burmese workers running.</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="help">Only Burmese workers are listed: real Celery workers don't write heartbeats here.</p>
+</div>
+{% endblock %}

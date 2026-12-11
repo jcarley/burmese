@@ -264,3 +264,64 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<(Envelope, TaskMessage), ProtocolE
     };
     Ok((Envelope { raw }, msg))
 }
+
+/// A failed task's stored envelope made ready to publish again, as the
+/// dashboard's retry does: the same task id, headers and body under a fresh
+/// `delivery_tag`, with no ETA or expiry (the retry runs now) and no
+/// `redelivered` flags. `retries` is kept.
+pub fn retry_payload(raw: &Value) -> Value {
+    let mut v = raw.clone();
+    if let Some(h) = v.get_mut("headers").and_then(Value::as_object_mut) {
+        h.remove("redelivered");
+        for k in ["eta", "expires"] {
+            if h.contains_key(k) {
+                h.insert(k.into(), Value::Null);
+            }
+        }
+    }
+    if let Some(p) = v.get_mut("properties").and_then(Value::as_object_mut) {
+        p.insert(
+            "delivery_tag".into(),
+            Value::String(uuid::Uuid::new_v4().to_string()),
+        );
+        if let Some(di) = p.get_mut("delivery_info").and_then(Value::as_object_mut) {
+            di.remove("redelivered");
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retry_payload_resets_delivery_and_schedule_only() {
+        let raw = json!({
+            "body": "W10=",
+            "headers": {"id": "a", "retries": 3, "eta": "2026-01-01T00:00:00", "expires": "x", "redelivered": true},
+            "properties": {"delivery_tag": "old", "priority": 6,
+                           "delivery_info": {"routing_key": "q", "redelivered": true}},
+        });
+        let v = retry_payload(&raw);
+        assert_ne!(v["properties"]["delivery_tag"], "old");
+        assert_eq!(v["headers"]["eta"], Value::Null);
+        assert_eq!(v["headers"]["expires"], Value::Null);
+        assert!(v["headers"].get("redelivered").is_none());
+        assert!(
+            v["properties"]["delivery_info"]
+                .get("redelivered")
+                .is_none()
+        );
+        assert_eq!(
+            (&v["body"], &v["headers"]["id"], &v["headers"]["retries"]),
+            (
+                &raw["body"],
+                &raw["headers"]["id"],
+                &raw["headers"]["retries"]
+            )
+        );
+        assert_eq!(v["properties"]["priority"], 6);
+    }
+}

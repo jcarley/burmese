@@ -21,6 +21,17 @@ impl RedisQueueReader {
         let (_, conn) = client::connect_manager(&cfg).await.map_err(redis_err)?;
         Ok(Self { cfg, conn })
     }
+
+    /// `LLEN` of each of `keys`.
+    async fn lens(&self, keys: &[String]) -> Result<Vec<usize>, BrokerError> {
+        let mut pipe = redis::pipe();
+        for k in keys {
+            pipe.cmd("LLEN").arg(k);
+        }
+        pipe.query_async(&mut self.conn.clone())
+            .await
+            .map_err(redis_err)
+    }
 }
 
 #[async_trait]
@@ -35,11 +46,7 @@ impl QueueReader for RedisQueueReader {
         // the newest of each list.
         let keys = brpop_keys(queues, &self.cfg);
         let mut conn = self.conn.clone();
-        let mut pipe = redis::pipe();
-        for k in &keys {
-            pipe.cmd("LLEN").arg(k);
-        }
-        let lens: Vec<usize> = pipe.query_async(&mut conn).await.map_err(redis_err)?;
+        let lens = self.lens(&keys).await?;
         let total = lens.iter().sum();
 
         let (mut skip, mut want) = (offset, limit);
@@ -77,5 +84,15 @@ impl QueueReader for RedisQueueReader {
             })
             .collect();
         Ok((total, page))
+    }
+
+    async fn lengths(&self, queues: &[String]) -> Result<Vec<usize>, BrokerError> {
+        // brpop_keys is priority-major: key i belongs to queue i % queues.len().
+        let lens = self.lens(&brpop_keys(queues, &self.cfg)).await?;
+        let mut out = vec![0; queues.len()];
+        for (i, n) in lens.into_iter().enumerate() {
+            out[i % queues.len()] += n;
+        }
+        Ok(out)
     }
 }

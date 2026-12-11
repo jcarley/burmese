@@ -5,6 +5,7 @@ mod backend;
 mod broker;
 mod client;
 mod keys;
+mod publisher;
 mod queues;
 mod restore;
 mod state_store;
@@ -12,6 +13,7 @@ mod state_store;
 pub use backend::RedisResultBackend;
 pub use broker::RedisBroker;
 pub use keys::brpop_keys;
+pub use publisher::RedisPublisher;
 pub use queues::RedisQueueReader;
 pub use state_store::RedisStateStore;
 
