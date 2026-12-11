@@ -363,7 +363,7 @@ def _exec_supervisor(config: bytes) -> NoReturn:
     fd = f.fileno()
     os.set_inheritable(fd, True)
     # The Rust supervisor handles SIGINT/SIGTERM itself (first: warm shutdown,
-    # second: cold). A Python SIGINT handler would be chained after Rust's and
+    # second: cold) and SIGQUIT (cold). A Python SIGINT handler would be chained after Rust's and
     # raise KeyboardInterrupt on exit. SIG_IGN survives exec, and Python
     # installs no handler of its own when SIGINT starts ignored, so Ctrl-C
     # reaches only the Rust handler.

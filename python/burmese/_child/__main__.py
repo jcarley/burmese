@@ -9,12 +9,13 @@
 
 import signal
 
-# First: a terminal's Ctrl-C (and a group-wide SIGTERM from systemd, tini -g or
+# First: a terminal's Ctrl-C or Ctrl-\ (and a group-wide SIGTERM from systemd, tini -g or
 # `kill -TERM -<pgid>`) reaches the whole process group, and only the
 # supervisor decides when to shut down. It stops children by draining them,
 # closing their socket (EOF), or SIGKILL.
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGQUIT, signal.SIG_IGN)  # Ctrl-\ reaches the group too
 
 import argparse  # noqa: E402
 import sys  # noqa: E402

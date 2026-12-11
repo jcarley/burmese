@@ -7,9 +7,10 @@
 //!   `shutdown_timeout`; unlimited by default). Jobs it gave up on are resolved
 //!   by killing the pool and stored as `WorkerLostError`. Then the pool is shut
 //!   down (bounded; it falls back to a kill) and [`run`] returns `Ok`.
-//! - **Second signal (cold):** the zygote and workers are killed at once. Jobs in
-//!   flight resolve as `WorkerLostError` and are stored; messages still unacked
-//!   are left for the visibility-timeout sweep. [`run`] returns
+//! - **Second signal, or SIGQUIT at any time (cold):** the zygote and workers
+//!   are killed at once. Jobs in flight resolve as `WorkerLostError` and are
+//!   stored, except `acks_late` ones, whose messages are restored to their
+//!   queues (as Celery 5.5+'s cold shutdown leaves them unacked for redelivery). [`run`] returns
 //!   [`WorkerError::ColdShutdown`]. A second signal after every task is done
 //!   (while the idle pool is stopping) just kills the pool; `run` returns `Ok`.
 //!
@@ -56,10 +57,11 @@ pub fn run(cfg: WorkerConfig) -> Result<(), WorkerError> {
     result
 }
 
-/// SIGINT and SIGTERM, received as one stream.
+/// SIGINT, SIGTERM and SIGQUIT, received as one stream.
 struct Signals {
     int: Signal,
     term: Signal,
+    quit: Signal,
 }
 
 impl Signals {
@@ -71,6 +73,7 @@ impl Signals {
         Ok(Self {
             int: listen(SignalKind::interrupt())?,
             term: listen(SignalKind::terminate())?,
+            quit: listen(SignalKind::quit())?,
         })
     }
 
@@ -79,6 +82,7 @@ impl Signals {
         tokio::select! {
             _ = self.int.recv() => "SIGINT",
             _ = self.term.recv() => "SIGTERM",
+            _ = self.quit.recv() => "SIGQUIT",
         }
     }
 }
@@ -191,9 +195,22 @@ pub fn banner(cfg: &WorkerConfig, memory_limit: MemoryLimit, tasks: usize) -> Ve
 }
 
 /// A shutdown signal: the first is warm (stop consuming, let running jobs
-/// finish), the second is cold (kill the pool). Later ones change nothing.
-fn on_signal(name: &str, token: &CancellationToken, pool: &ProcessPool, cold: &mut bool) {
-    if !token.is_cancelled() {
+/// finish), the second, or any SIGQUIT, is cold (kill the pool). Later ones
+/// change nothing.
+fn on_signal(
+    name: &str,
+    token: &CancellationToken,
+    pool: &ProcessPool,
+    consumer: &Consumer,
+    cold: &mut bool,
+) {
+    if name == "SIGQUIT" && !*cold {
+        tracing::warn!("SIGQUIT received: cold shutdown; killing worker processes");
+        token.cancel();
+        *cold = true;
+        consumer.cold();
+        pool.kill();
+    } else if !token.is_cancelled() {
         tracing::info!(
             "{name} received: warm shutdown; waiting for running tasks \
              (send it again to abort them)"
@@ -202,6 +219,7 @@ fn on_signal(name: &str, token: &CancellationToken, pool: &ProcessPool, cold: &m
     } else if !*cold {
         tracing::warn!("{name} received again: cold shutdown; killing worker processes");
         *cold = true;
+        consumer.cold();
         pool.kill();
     }
 }
@@ -288,7 +306,7 @@ async fn run_async(cfg: WorkerConfig) -> Result<(), WorkerError> {
         let result = loop {
             tokio::select! {
                 r = &mut run => break r,
-                name = signals.recv() => on_signal(name, &token, &pool, &mut cold),
+                name = signals.recv() => on_signal(name, &token, &pool, &consumer, &mut cold),
             }
         };
         if let Err(e) = result {

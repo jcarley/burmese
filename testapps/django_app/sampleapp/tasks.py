@@ -257,3 +257,10 @@ def soft_limited_cpu():
     except SoftTimeLimitExceeded:
         return "soft"
     return "not interrupted"
+
+
+@shared_task(bind=True, acks_late=True)
+def late_sleep(self):
+    if _attempt(self.request.id) == 1:
+        time.sleep(30)
+    return "done"

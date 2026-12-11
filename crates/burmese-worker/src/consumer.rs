@@ -36,6 +36,7 @@ use burmese_core::traits::{
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
@@ -64,6 +65,8 @@ struct Inner {
     shutdown_timeout: Option<Duration>,
     /// Bound on rate-limited messages held at once.
     concurrency: usize,
+    /// Set by [`Consumer::cold`].
+    cold: AtomicBool,
     /// Jobs still running when `shutdown_timeout` expired; see
     /// [`Consumer::drain_detached`]. Each job holds an `Arc<Inner>`, so dropping
     /// the `Consumer` never aborts them.
@@ -112,6 +115,7 @@ impl Consumer {
                 hostname: cfg.hostname.clone(),
                 restore_interval: cfg.restore_interval,
                 concurrency: cfg.sizing.concurrency.max(1),
+                cold: AtomicBool::new(false),
                 shutdown_timeout: cfg.shutdown_timeout,
                 detached: Mutex::new(JoinSet::new()),
             }),
@@ -132,6 +136,13 @@ impl Consumer {
     pub async fn run(&self, shutdown: CancellationToken) -> Result<(), WorkerError> {
         tokio::join!(self.inner.sweep(&shutdown), self.inner.consume(&shutdown));
         Ok(())
+    }
+
+    /// Cold shutdown: from now on an `acks_late` job that fails (its process
+    /// was killed) has its message restored to its queue at once, with no
+    /// result stored. Early-acked jobs still store their failure.
+    pub fn cold(&self) {
+        self.inner.cold.store(true, Ordering::SeqCst);
     }
 
     /// How many jobs `run` left running at its shutdown timeout (without
@@ -457,6 +468,14 @@ impl Inner {
                 outcome.state,
                 OutcomeState::Ignored | OutcomeState::Rejected { requeue: true }
             );
+            if opts.acks_late
+                && outcome.state == OutcomeState::Failure
+                && this.cold.load(Ordering::SeqCst)
+            {
+                tracing::warn!("cold shutdown: restoring task {}[{}]", msg.task, msg.id);
+                this.restore(&tag).await;
+                return;
+            }
             if opts.acks_late && settle(&opts, &outcome) == Settle::Requeue {
                 let exc = outcome
                     .exception
@@ -1494,6 +1513,36 @@ mod tests {
         let runs = run_instants(&h.exec);
         assert!(runs[1] - runs[0] >= Duration::from_millis(1990), "{runs:?}");
         h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_restores_only_acks_late() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("lt", "t.block", json!([]), Msg::default()),
+        );
+        broker.push("celery", &message("ea", "t.add", json!([]), Msg::default()));
+        let gate = Arc::new(Semaphore::new(0));
+        let mut exec = FakeExecutor::new(2, Box::new(|job| failed(job, "WorkerLostError")));
+        exec.gate = Some(gate.clone());
+        exec.options.insert("t.block".into(), late(|_| {}));
+        let h = start(broker, exec);
+        h.wait_state("lt", TaskState::Started).await;
+        h.wait_state("ea", TaskState::Started).await;
+        h.shutdown.cancel();
+        h.consumer.cold();
+        gate.add_permits(2);
+        h.handle.await.unwrap().unwrap();
+        assert_eq!(
+            h.broker.queue_len("celery"),
+            1,
+            "the acks_late message is back"
+        );
+        assert_eq!(h.broker.unacked_count(), 0);
+        assert!(h.backend.stored("lt").is_none());
+        let ea = h.backend.stored("ea").unwrap();
+        assert_eq!(ea.result["exc_type"], json!("WorkerLostError"));
     }
 
     #[tokio::test(start_paused = true)]

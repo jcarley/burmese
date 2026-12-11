@@ -288,3 +288,24 @@ def test_soft_time_limit_threads(django_app, one_process_two_threads):
     Python code (here a busy loop), not a blocking C call."""
     t = _tasks()
     assert t.soft_limited_cpu.delay().get(timeout=10) == "soft"
+
+
+def test_sigquit_cold_requeues_acks_late(django_app, redis_client, tmp_path):
+    """SIGQUIT is a cold shutdown: running acks_late tasks go back on the queue
+    at once (not after the visibility timeout) and another worker runs them."""
+    t = _tasks()
+    first = start_burmese_worker(concurrency=2, log_path=tmp_path / "first.log")
+    try:
+        r = t.late_sleep.delay()
+        wait_for(lambda: redis_client.get(f"testapp:attempts:{r.id}") == b"1")
+        time.sleep(0.5)
+        os.kill(first.pid, signal.SIGQUIT)
+        assert first.wait(timeout=10) != 0
+    finally:
+        stop_worker(first)
+    assert redis_client.llen("celery") == 1
+    second = start_burmese_worker(concurrency=2, log_path=tmp_path / "second.log")
+    try:
+        assert r.get(timeout=20) == "done"
+    finally:
+        stop_worker(second)
