@@ -54,6 +54,7 @@ class Context:
     errbacks = None
     timelimit = None
     ignore_result = False
+    _protected = False
     called_directly = True
     taskset = None
     utc = None
@@ -147,6 +148,14 @@ class Task:
         raise NotImplementedError("Tasks must define the run method.")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Celery's worker stack protection: the worker already pushed this job's
+        # request, so a base class whose __call__ calls super() runs in it
+        # instead of under a second, empty request.
+        stack = self.request_stack
+        top = stack[-1] if stack else None
+        if top is not None and len(stack) == 1 and not top.called_directly and not top._protected:
+            top._protected = True
+            return self.run(*args, **kwargs)
         _state.push_task(self)
         self.push_request(args=args, kwargs=kwargs)
         try:

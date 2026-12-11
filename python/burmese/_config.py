@@ -75,12 +75,14 @@ def _smart_import(path: str) -> Any:
         return getattr(importlib.import_module(module), attr)
 
 
-def _items(obj: Any) -> Iterator[tuple[str, Any]]:
+def _items(obj: Any, prefix: str) -> Iterator[tuple[str, Any]]:
+    """``obj``'s settings whose names start with ``prefix``; others are never read
+    (reading a deprecated Django setting warns)."""
     if isinstance(obj, dict):
-        yield from obj.items()
+        yield from ((k, v) for k, v in obj.items() if k.startswith(prefix))
         return
     for key in dir(obj):
-        if not key.startswith("_"):
+        if key.startswith(prefix) and not key.startswith("_"):
             yield key, getattr(obj, key)
 
 
@@ -114,10 +116,8 @@ class Settings(MutableMapping):
             if isinstance(obj, str):
                 obj = _smart_import(obj)
             prefix = f"{namespace}_" if namespace else ""
-            for key, value in _items(obj):
+            for key, value in _items(obj, prefix):
                 if prefix:
-                    if not key.startswith(prefix):
-                        continue
                     key = key[len(prefix):].lower()
                 self._loaded[key] = value
 

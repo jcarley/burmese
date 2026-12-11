@@ -10,7 +10,9 @@ requires-python = ">=3.10"
 
 [project.optional-dependencies]
 django = ["django>=5.0"]
-test = ["pytest", "psutil", "celery[redis]>=5.3", "django>=5.0", "redis"]
+test = ["pytest", "psutil", "django>=5.0", "redis"]
+# Real Celery, for the interop tests and the Celery legs of the baseline.
+interop = ["celery[redis]>=5.3"]
 
 [project.scripts]
 burmese = "burmese.cli:main"

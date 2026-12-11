@@ -57,7 +57,7 @@ if "BURMESE_TEST_RETRY_ON_STARTUP" in os.environ:
 if "BURMESE_TEST_CONNECTION_MAX_RETRIES" in os.environ:
     CELERY_BROKER_CONNECTION_MAX_RETRIES = int(os.environ["BURMESE_TEST_CONNECTION_MAX_RETRIES"])
 if "BURMESE_TEST_TASK_QUEUES" in os.environ:
-    from kombu import Queue
+    from burmese import Queue
 
     CELERY_TASK_QUEUES = [Queue(q) for q in os.environ["BURMESE_TEST_TASK_QUEUES"].split(",")]
 if os.environ.get("BURMESE_TEST_TASK_LOGGING") == "1":

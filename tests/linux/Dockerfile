@@ -21,7 +21,7 @@ COPY . .
 # Everything is compiled here, once: the extension (maturin) and the Rust test
 # binaries, so `docker run` only runs tests.
 RUN uv venv --python /usr/local/bin/python3.12 .venv \
-    && uv pip install maturin -e '.[test]' \
+    && uv pip install maturin -e '.[test,interop]' \
     && maturin develop \
     && cargo test --workspace --no-run
 

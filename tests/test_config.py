@@ -87,3 +87,18 @@ def test_queue_objects_and_strings():
     assert queue_names([Queue("a"), "b", Queue("a")]) == ["a", "b"]
     assert Queue("x", routing_key="x").name == "x"
     assert queue_names(None) == []
+
+
+def test_namespace_reads_only_its_settings():
+    from burmese._config import Settings
+
+    class Source:
+        CELERY_BROKER_URL = "redis://x"
+
+        @property
+        def EMAIL_TIMEOUT(self):  # noqa: N802 - a deprecated Django setting
+            raise AssertionError("read a setting outside the namespace")
+
+    conf = Settings()
+    conf.config_from_object(Source(), namespace="CELERY")
+    assert conf.broker_url == "redis://x"

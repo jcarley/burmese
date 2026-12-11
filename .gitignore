@@ -8,3 +8,4 @@ __pycache__/
 testapps/django_app/db.sqlite3
 .fixtures-venv-*/
 .matrix-venv-*/
+.no-celery-venv/

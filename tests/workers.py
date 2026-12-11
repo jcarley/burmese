@@ -38,9 +38,14 @@ def _spawn(cmd, log_path, env=None):
             log.close()
 
 
-def start_celery_worker(concurrency=2, log_path=None):
+# The Burmese test app (`burmese`), and its real-Celery twin (task names alike).
+BURMESE_APP = "proj"
+CELERY_APP = "celery_peer"
+
+
+def start_celery_worker(concurrency=2, log_path=None, app=CELERY_APP):
     cmd = [
-        sys.executable, "-m", "celery", "-A", "proj", "worker",
+        sys.executable, "-m", "celery", "-A", app, "worker",
         "-P", "prefork", "-c", str(concurrency), "-l", "info",
     ]  # fmt: skip
     return _spawn(cmd, log_path)
@@ -53,8 +58,9 @@ def start_burmese_worker(
     ready_timeout=30,
     extra_env=None,
     loglevel="info",
+    app=BURMESE_APP,
 ):
-    """Run `burmese -A proj worker [-c N] ...` and wait until it logs ``ready.``.
+    """Run `burmese -A APP worker [-c N] ...` and wait until it logs ``ready.``.
 
     ``concurrency=None`` leaves out ``-c`` (so ``--processes``/``--threads``
     aren't capped), ``loglevel=None`` leaves out ``-l``. ``extra_env`` is added to the worker's environment only.
@@ -67,7 +73,7 @@ def start_burmese_worker(
         fd, log_path = tempfile.mkstemp(prefix="burmese-worker-", suffix=".log")
         os.close(fd)
     log_path = Path(log_path)
-    cmd = [sys.executable, "-m", "burmese", "-A", "proj", "worker"]
+    cmd = [sys.executable, "-m", "burmese", "-A", app, "worker"]
     if loglevel is not None:
         cmd += ["-l", loglevel]
     if concurrency is not None:

@@ -9,7 +9,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from kombu.utils import json as kombu_json
+from conftest import needs_celery
 
 from burmese import _native
 
@@ -56,14 +56,10 @@ def worker_process_state():
     # load_app sets the process-global task_join_will_block, as a worker
     # process would. Keep it on for these tests (app() is cached, so load_app
     # runs once) and off for the rest of the session, whose tests call .get().
-    from celery._state import _set_task_join_will_block
-
     from burmese import _state
 
-    _set_task_join_will_block(True)
     _state._set_task_join_will_block(True)
     yield
-    _set_task_join_will_block(False)
     _state._set_task_join_will_block(False)
 
 
@@ -81,15 +77,28 @@ def run(name, args, retries=0, **kw):
 
 
 def test_load_app(django_app):
+    from burmese import _state
+    from burmese._app import load_app
+
+    _state._set_task_join_will_block(False)
+    assert load_app("proj.celery:app") is django_app
+    assert "sampleapp.tasks.add" in django_app.tasks
+    assert _state.task_join_will_block()
+
+
+def test_load_celery_app(celery_peer_app):
     from celery._state import _set_task_join_will_block, task_join_will_block
     from celery.app.task import Task
 
     from burmese._app import load_app
 
     _set_task_join_will_block(False)
-    assert load_app("proj.celery:app") is django_app
-    assert "sampleapp.tasks.add" in django_app.tasks
-    assert task_join_will_block() and Task._stackprotected
+    try:
+        assert load_app("celery_peer") is celery_peer_app
+        assert "sampleapp.tasks.add" in celery_peer_app.tasks
+        assert task_join_will_block() and Task._stackprotected
+    finally:
+        _set_task_join_will_block(False)
 
 
 def test_success(django_app):
@@ -202,8 +211,8 @@ def test_hook_errors_are_logged_not_fatal(django_app, redis_client, caplog):
 
 
 def test_memory_error_in_hook_propagates(django_app):
+    from burmese import _state
     from burmese._child.runner import execute
-    from celery._state import _task_stack
 
     def on_success(*args):
         raise MemoryError
@@ -215,7 +224,7 @@ def test_memory_error_in_hook_propagates(django_app):
             execute(app(), job("sampleapp.tasks.add", [1, 2]))
     finally:
         del task.on_success
-    assert task.request.id is None and _task_stack.top is None
+    assert task.request.id is None and _state.get_current_task() is None
 
 
 def test_retry_hooks(django_app, redis_client):
@@ -275,7 +284,10 @@ def test_special_types_roundtrip():
     assert _native.loads(_native.dumps(v)) == v
 
 
+@needs_celery
 def test_dumps_is_kombu_compatible():
+    from kombu.utils import json as kombu_json
+
     v = dict(SPECIAL, day=date(2026, 1, 2), t=time(3, 4, 5), n=[1, 2.5, None, True, "x"])
     assert kombu_json.loads(_native.dumps(v)) == v
     assert _native.loads(kombu_json.dumps(v).encode()) == v
@@ -324,8 +336,11 @@ def test_dumps_rejects_unsupported(bad):
     assert issubclass(_native.EncodeError, TypeError)
 
 
+@needs_celery
 @pytest.mark.parametrize("version", ["celery-5.3", "celery-5.7"])
 def test_loads_matches_types_fixture(version):
+    from kombu.utils import json as kombu_json
+
     msg = json.loads((FIXTURES / version / "messages/types.json").read_text())
     body = base64.b64decode(msg["body"])
     args, kwargs, embed = _native.loads(body)

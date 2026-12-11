@@ -163,7 +163,7 @@ async fn stored_json_matches_fixture_shape() {
 const ASYNC_RESULT: &str = r#"
 import sys, django
 django.setup()
-from proj.celery import app
+from celery_peer.celery import app
 from celery.result import AsyncResult
 r = AsyncResult(sys.argv[1], app=app)
 try:

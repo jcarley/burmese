@@ -13,7 +13,8 @@ import pytest
 from burmese import cli
 
 sys.path.insert(0, os.path.dirname(__file__))
-from workers import APP_DIR, start_burmese_worker, stop_worker, wait_for  # noqa: E402
+from conftest import needs_celery  # noqa: E402
+from workers import APP_DIR, CELERY_APP, start_burmese_worker, stop_worker, wait_for  # noqa: E402
 
 
 def _tasks():
@@ -274,16 +275,17 @@ def test_temporary_log_removed():
 
 
 def _config(argv=(), **conf):
-    from celery import Celery
+    from burmese import Celery
+    from burmese._compat import for_app
 
     app = Celery("t", set_as_current=False)
     app.conf.update(broker_url="redis://localhost:6379/0", **conf)
     args = cli.build_parser().parse_args(["-A", "t", "worker", *argv])
-    return cli.worker_config(args, app.conf, app.amqp.queues)
+    return cli.worker_config(args, app.conf, for_app(app).queues(app))
 
 
 def test_queues_default_to_task_queues():
-    from kombu import Queue
+    from burmese import Queue
 
     cfg = _config(task_queues=[Queue("celery"), Queue("low"), Queue("celery")])
     assert cfg["queues"] == ["celery", "low"]
@@ -404,9 +406,12 @@ def test_task_logger_info_hidden_at_warning_level(burmese):
     assert "quiet-please" not in _log(proc)
 
 
-def test_billiard_after_fork_hooks_run_in_workers(burmese):
-    burmese()
-    assert _tasks().after_fork_ran.delay().get(timeout=15) is True
+@needs_celery
+def test_billiard_after_fork_hooks_run_in_workers(burmese, celery_peer_app):
+    from celery_peer import tasks  # a Celery app's billiard hooks, under `burmese -A celery_peer`
+
+    burmese(app=CELERY_APP)
+    assert tasks.after_fork_ran.delay().get(timeout=15) is True
 
 
 def test_consumes_task_queues_without_q(burmese):
@@ -415,6 +420,7 @@ def test_consumes_task_queues_without_q(burmese):
     assert res.get(timeout=15) == 9
 
 
+@needs_celery
 def test_task_options_now_supported_signals_still_named():
     from celery import Celery, signals
 
@@ -439,12 +445,12 @@ def test_task_options_now_supported_signals_still_named():
     assert any("task_failure" in f for f in found), found
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("celery").Task, "retry_on_worker_lost"),
-    reason="retry_on_worker_lost is Celery 5.5+",
-)
+@needs_celery
 def test_retry_on_worker_lost_warned():
-    from celery import Celery
+    from celery import Celery, Task
+
+    if not hasattr(Task, "retry_on_worker_lost"):
+        pytest.skip("retry_on_worker_lost is Celery 5.5+")
 
     app = Celery("t", set_as_current=False)
 
@@ -455,6 +461,7 @@ def test_retry_on_worker_lost_warned():
     assert "retry_on_worker_lost (tasks: a.lost)" in cli._unsupported_settings(app)
 
 
+@needs_celery
 def test_unsupported_worker_settings_warned():
     from celery import Celery
 
