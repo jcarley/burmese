@@ -45,8 +45,12 @@ pub trait Broker: Send + Sync {
         timeout: Duration,
     ) -> Result<Option<Delivery>, BrokerError>;
     async fn ack(&self, tag: &DeliveryTag) -> Result<(), BrokerError>;
-    /// Push back now (warm shutdown) with redelivered=true.
+    /// Push back now (warm shutdown) with redelivered=true, to be received next.
     async fn restore(&self, tag: &DeliveryTag) -> Result<(), BrokerError>;
+    /// kombu's `reject(requeue=True)`: push back with redelivered=true to the
+    /// back of its queue (received after what is already waiting). A tag that
+    /// is no longer unacked is a no-op.
+    async fn requeue(&self, tag: &DeliveryTag) -> Result<(), BrokerError>;
     /// [`Broker::restore`] each of `tags` (warm shutdown's ETA-held messages),
     /// one result per tag, in order. Implementations should reuse one
     /// connection and give up on a tag after `per_tag`; this default restores

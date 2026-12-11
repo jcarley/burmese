@@ -7,7 +7,8 @@ socket, never stdin/stdout, so task output can't corrupt it.
 - supervisor -> worker: ``run``, ``drain``.
 
 On ``drain`` or EOF the worker stops reading, finishes in-flight jobs and
-returns 0. A job that escapes ``execute()`` with MemoryError, SystemExit or
+returns 0. With one thread, jobs run on the main thread (frames are read on
+another), so a soft time limit can be delivered by SIGALRM (see ``limits``). A job that escapes ``execute()`` with MemoryError, SystemExit or
 KeyboardInterrupt still gets a FAILURE ``done``, flagged ``"drain": true`` so
 the supervisor drains this process and forks a fresh one.
 """
@@ -15,6 +16,7 @@ the supervisor drains this process and forks a fresh one.
 from __future__ import annotations
 
 import os
+import queue
 import resource
 import socket
 import sys
@@ -26,6 +28,7 @@ from typing import Any
 
 from burmese import _native
 from burmese._child import runner
+from burmese._child.limits import soft_limit
 
 # Exceptions after which this process shouldn't be trusted with more work.
 FATAL = (MemoryError, SystemExit, KeyboardInterrupt)
@@ -77,7 +80,14 @@ def peak_rss_kib() -> int:
     return maxrss // 1024 if sys.platform == "darwin" else maxrss
 
 
-def serve(app: Any, socket_path: str, worker_id: int, threads: int, tasks: list[str] | None = None) -> int:
+def serve(
+    app: Any,
+    socket_path: str,
+    worker_id: int,
+    threads: int,
+    tasks: list[str] | None = None,
+    options: dict[str, dict] | None = None,
+) -> int:
     """Run jobs from the supervisor on ``threads`` threads until drained."""
     sock = connect(socket_path)
     lock = threading.Lock()
@@ -98,29 +108,58 @@ def serve(app: Any, socket_path: str, worker_id: int, threads: int, tasks: list[
     }
     if tasks is not None:  # spawned workers stand in for the zygote's hello
         hello["tasks"] = tasks
+        hello["options"] = options
     send(hello)
 
-    pool = ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix=f"burmese-w{worker_id}")
     try:
-        for frame in read_frames(sock):
-            kind = frame.get("type") if isinstance(frame, dict) else None
-            if kind == "run":
-                pool.submit(_run_job, app, frame["job"], send)
-            elif kind == "drain":
-                break
-            else:
-                print(f"burmese worker {worker_id}: ignoring frame {frame!r}", file=sys.stderr)
+        if threads <= 1:
+            _serve_main_thread(app, sock, worker_id, send)
+        else:
+            pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix=f"burmese-w{worker_id}")
+            try:
+                for job in _jobs(sock, worker_id):
+                    pool.submit(_run_job, app, job, send)
+            finally:
+                pool.shutdown(wait=True)
     finally:
-        pool.shutdown(wait=True)
         sock.close()
     return 0
+
+
+def _jobs(sock: socket.socket, worker_id: int) -> Iterator[dict]:
+    """The jobs of ``run`` frames, until ``drain`` or EOF."""
+    for frame in read_frames(sock):
+        kind = frame.get("type") if isinstance(frame, dict) else None
+        if kind == "run":
+            yield frame["job"]
+        elif kind == "drain":
+            return
+        else:
+            print(f"burmese worker {worker_id}: ignoring frame {frame!r}", file=sys.stderr)
+
+
+def _serve_main_thread(app: Any, sock: socket.socket, worker_id: int, send: Callable[[dict], None]) -> None:
+    """``--threads 1``: run jobs on this (the main) thread, one at a time."""
+    jobs: queue.SimpleQueue = queue.SimpleQueue()
+
+    def read() -> None:
+        try:
+            for job in _jobs(sock, worker_id):
+                jobs.put(job)
+        finally:
+            jobs.put(None)  # drain or EOF
+
+    threading.Thread(target=read, name=f"burmese-w{worker_id}-reader", daemon=True).start()
+    while (job := jobs.get()) is not None:
+        _run_job(app, job, send)
 
 
 def _run_job(app: Any, job: dict, send: Callable[[dict], None]) -> None:
     """Thread wrapper: every ``run`` gets exactly one ``done``."""
     drain = False
     try:
-        outcome = runner.execute(app, job)
+        with soft_limit(job.get("soft_time_limit"), job.get("task", "?"), job.get("id", "?")):
+            outcome = runner.execute(app, job)
     except BaseException as exc:  # noqa: BLE001 - a worker thread must never die silently
         outcome = _escaped(job, exc)
         drain = isinstance(exc, FATAL)

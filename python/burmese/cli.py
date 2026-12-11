@@ -186,15 +186,15 @@ def _check_transport_options(options: dict[str, Any]) -> None:
         )
 
 
-# Celery task options Burmese doesn't honor yet (roadmap iteration 3). Read from
-# each task, so `task_*` config, `task_annotations` and `@app.task(...)` all count.
-UNSUPPORTED_TASK_OPTIONS = (
-    "acks_late",
-    "reject_on_worker_lost",
-    "time_limit",
-    "soft_time_limit",
-    "rate_limit",
-)
+# Celery task options Burmese doesn't honor (not planned yet). Read from each
+# task, so `task_*` config, `task_annotations` and `@app.task(...)` all count.
+UNSUPPORTED_TASK_OPTIONS = ("retry_on_worker_lost",)
+# Celery 5.5+ worker settings Burmese doesn't honor, with the value that means
+# "off" (a key missing on older Celery reads as that value).
+UNSUPPORTED_WORKER_SETTINGS = {
+    "worker_soft_shutdown_timeout": 0.0,
+    "worker_eta_task_limit": None,
+}
 # Celery signals Burmese never sends (roadmap: signals iteration).
 UNSUPPORTED_SIGNALS = (
     "task_received",
@@ -221,8 +221,7 @@ UNSUPPORTED_SIGNALS = (
 def _unsupported_settings(app: Any) -> list[str]:
     """What the app relies on that Burmese ignores, one line each.
 
-    Silently ignoring these changes delivery: ``acks_late`` tasks aren't
-    redelivered when a worker dies, time limits never stop a stuck task.
+    Silently ignoring these would change delivery or shutdown without a word.
     """
     from celery import signals
 
@@ -233,6 +232,10 @@ def _unsupported_settings(app: Any) -> list[str]:
         if names:
             more = f", +{len(names) - 3} more" if len(names) > 3 else ""
             found.append(f"{option} (tasks: {', '.join(names[:3])}{more})")
+    for key, off in UNSUPPORTED_WORKER_SETTINGS.items():
+        value = app.conf.get(key, off)
+        if value != off:
+            found.append(f"{key} = {value}")
     hooked = [s for s in UNSUPPORTED_SIGNALS if _app_receivers(getattr(signals, s))]
     if hooked:
         found.append(f"receivers of signals Burmese doesn't send: {', '.join(hooked)}")
@@ -363,7 +366,7 @@ def _exec_supervisor(config: bytes) -> NoReturn:
     fd = f.fileno()
     os.set_inheritable(fd, True)
     # The Rust supervisor handles SIGINT/SIGTERM itself (first: warm shutdown,
-    # second: cold). A Python SIGINT handler would be chained after Rust's and
+    # second: cold) and SIGQUIT (cold). A Python SIGINT handler would be chained after Rust's and
     # raise KeyboardInterrupt on exit. SIG_IGN survives exec, and Python
     # installs no handler of its own when SIGINT starts ignored, so Ctrl-C
     # reaches only the Rust handler.

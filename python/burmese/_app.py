@@ -35,6 +35,45 @@ def load_app(spec: str) -> Celery:
     return app
 
 
+def task_options(app: Celery) -> dict[str, dict]:
+    """Each task's delivery options, as the worker applies them, by task name.
+
+    Sent to the supervisor (which never imports the app) in the hello. Values
+    are read from the bound task, so ``task_*`` config, ``task_annotations``
+    and ``@app.task(...)`` all count, as in Celery.
+    """
+    from celery.utils.time import rate
+
+    disable_rate_limits = bool(app.conf.worker_disable_rate_limits)
+
+    def ack_flag(task, name: str) -> bool:
+        # 5.5+ splits acks_on_failure_or_timeout; 5.3 has only the latter.
+        value = getattr(task, name, None)
+        if value is None:
+            value = getattr(task, "acks_on_failure_or_timeout", None)
+        return True if value is None else bool(value)
+
+    def seconds(value) -> float | None:
+        return float(value) if value else None
+
+    out = {}
+    for name, task in app.tasks.items():
+        per_second = None if disable_rate_limits else rate(task.rate_limit)
+        out[name] = {
+            "acks_late": bool(task.acks_late),
+            "reject_on_worker_lost": bool(task.reject_on_worker_lost),
+            "acks_on_failure": ack_flag(task, "acks_on_failure"),
+            "acks_on_timeout": ack_flag(task, "acks_on_timeout"),
+            "ignore_result": bool(task.ignore_result),
+            "store_errors_even_if_ignored": bool(task.store_errors_even_if_ignored),
+            "track_started": bool(task.track_started),
+            "time_limit": seconds(task.time_limit),
+            "soft_time_limit": seconds(task.soft_time_limit),
+            "rate_limit": float(per_second) if per_second else None,
+        }
+    return out
+
+
 def setup_logging(app: Celery, loglevel: str) -> None:
     """Task logging as ``celery worker -l LEVEL`` sets it up.
 

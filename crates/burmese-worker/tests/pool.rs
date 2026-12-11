@@ -3,7 +3,8 @@
 //! Needs `BURMESE_PY` (the repo venv python with burmese installed; `make test-rust`
 //! sets it). Without it every test is skipped at runtime.
 use burmese_worker::{
-    Executor, Job, Outcome, OutcomeState, PoolError, ProcessPool, Sizing, StartMethod, WorkerConfig,
+    Executor, Job, Outcome, OutcomeState, PoolError, ProcessPool, Sizing, StartMethod, TaskOptions,
+    WorkerConfig,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -37,6 +38,8 @@ fn job(task: &str, args: Vec<Value>) -> Job {
         task,
         args,
         kwargs: Map::new(),
+        time_limit: None,
+        soft_time_limit: None,
     }
 }
 
@@ -430,5 +433,101 @@ async fn concurrency_bounds_in_flight() {
         .unwrap();
     assert_eq!(out.result, json!(2));
     drop(slots);
+    stop(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_exposes_task_options() {
+    for method in [StartMethod::Fork, StartMethod::Spawn] {
+        let Some(mut cfg) = config(1, 1) else { return };
+        cfg.start_method = method;
+        let pool = start(&cfg).await;
+        let late = pool.options("sampleapp.tasks.late_dies_once");
+        assert!(
+            late.acks_late && late.reject_on_worker_lost,
+            "{method:?}: {late:?}"
+        );
+        assert_eq!(
+            pool.options("sampleapp.tasks.rate_limited").rate_limit,
+            Some(1.0)
+        );
+        assert_eq!(pool.options("nope"), TaskOptions::default());
+        stop(pool).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_limit_kills_and_reports_time_limit_exceeded() {
+    let Some(cfg) = config(1, 2) else { return };
+    let pool = start(&cfg).await;
+    let limited = Job {
+        time_limit: Some(1.0),
+        ..job("sleep_for", vec![json!(30)])
+    };
+    let sibling = job("sleep_for", vec![json!(30)]);
+    let started = std::time::Instant::now();
+    let (a, b) = timeout(T, async {
+        let (sa, sb) = (pool.acquire().await, pool.acquire().await);
+        tokio::join!(sa.run(limited), sb.run(sibling))
+    })
+    .await
+    .expect("jobs timed out");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let exc = a.exception.unwrap();
+    assert_eq!(exc.exc_type, "TimeLimitExceeded");
+    assert_eq!(exc.exc_message, vec![json!(1.0)]);
+    assert_eq!(b.exception.unwrap().exc_type, "WorkerLostError");
+    // The killed worker was replaced.
+    assert_eq!(
+        run(&pool, "add", vec![json!(1), json!(2)]).await.result,
+        json!(3)
+    );
+    stop(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_limit_timer_is_disarmed_by_done() {
+    let Some(cfg) = config(1, 1) else { return };
+    let pool = start(&cfg).await;
+    let quick = Job {
+        time_limit: Some(0.5),
+        ..job("add", vec![json!(1), json!(1)])
+    };
+    let out = timeout(T, async { pool.acquire().await.run(quick).await })
+        .await
+        .unwrap();
+    assert_eq!(out.state, OutcomeState::Success);
+    let pid = pool.workers()[0].pid;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(alive(pid as u64));
+    assert_eq!(pool.workers()[0].pid, pid);
+    stop(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_limit_timer_ends_with_its_job() {
+    // A retry keeps its task id: the first run's limit must not kill the next run.
+    let Some(cfg) = config(1, 1) else { return };
+    let pool = start(&cfg).await;
+    let first = Job {
+        time_limit: Some(1.0),
+        ..job("add", vec![json!(1), json!(1)])
+    };
+    let again = Job {
+        id: first.id.clone(),
+        ..job("sleep_for", vec![json!(2)])
+    };
+    let out = timeout(T, async { pool.acquire().await.run(first).await })
+        .await
+        .unwrap();
+    assert_eq!(out.state, OutcomeState::Success);
+    let out = timeout(T, async { pool.acquire().await.run(again).await })
+        .await
+        .unwrap();
+    assert_eq!(out.state, OutcomeState::Success, "{out:?}");
     stop(pool).await;
 }

@@ -415,18 +415,16 @@ def test_consumes_task_queues_without_q(burmese):
     assert res.get(timeout=15) == 9
 
 
-def test_unsupported_task_options_and_signals_are_named():
+def test_task_options_now_supported_signals_still_named():
     from celery import Celery, signals
 
     app = Celery("t", set_as_current=False)
     app.conf.task_soft_time_limit = 30
+    app.conf.worker_prefetch_multiplier = 1
+    app.conf.worker_disable_prefetch = True
 
-    @app.task(name="a.late", acks_late=True, rate_limit="10/m", shared=False)
+    @app.task(name="a.late", acks_late=True, rate_limit="10/m", time_limit=5, shared=False)
     def late():
-        pass
-
-    @app.task(name="a.plain", shared=False)
-    def plain():
         pass
 
     def receiver(**kw):
@@ -437,19 +435,39 @@ def test_unsupported_task_options_and_signals_are_named():
         found = cli._unsupported_settings(app)
     finally:
         signals.task_failure.disconnect(receiver)
-    assert "acks_late (tasks: a.late)" in found
-    assert "rate_limit (tasks: a.late)" in found
-    # From config, so on every task (shared ones from other test apps too).
-    assert any(f.startswith("soft_time_limit (tasks: a.late, a.plain") for f in found), found
+    assert [f for f in found if "signals" not in f] == [], found
     assert any("task_failure" in f for f in found), found
 
-    clean = Celery("t2", set_as_current=False)
 
-    @clean.task(name="t.ok", shared=False)
-    def ok():
+@pytest.mark.skipif(
+    not hasattr(__import__("celery").Task, "retry_on_worker_lost"),
+    reason="retry_on_worker_lost is Celery 5.5+",
+)
+def test_retry_on_worker_lost_warned():
+    from celery import Celery
+
+    app = Celery("t", set_as_current=False)
+
+    @app.task(name="a.lost", retry_on_worker_lost=True, shared=False)
+    def lost():
         pass
 
-    assert [f for f in cli._unsupported_settings(clean) if "signals" not in f] == []
+    assert "retry_on_worker_lost (tasks: a.lost)" in cli._unsupported_settings(app)
+
+
+def test_unsupported_worker_settings_warned():
+    from celery import Celery
+
+    from celery.app.defaults import NAMESPACES
+
+    if "soft_shutdown_timeout" not in NAMESPACES["worker"]:
+        pytest.skip("Celery 5.5+ settings")
+    app = Celery("t", set_as_current=False)
+    app.conf.worker_soft_shutdown_timeout = 5
+    app.conf.worker_eta_task_limit = 100
+    found = cli._unsupported_settings(app)
+    assert "worker_soft_shutdown_timeout = 5" in found, found
+    assert "worker_eta_task_limit = 100" in found, found
 
 
 def test_redis_timeouts_mapped_from_celery_config():

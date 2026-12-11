@@ -253,3 +253,59 @@ def test_restore_after_burmese_crash(django_app, redis_client, tmp_path, second)
         assert r.get(timeout=60) == 42
     finally:
         stop_worker(proc)
+
+
+@pytest.fixture
+def one_process_two_threads(django_app, tmp_path):
+    proc = start_burmese_worker(
+        concurrency=None,
+        extra_args=["--processes", "1", "--threads", "2"],
+        log_path=tmp_path / "burmese-worker.log",
+    )
+    try:
+        yield proc
+    finally:
+        stop_worker(proc)
+
+
+def test_hard_limit_sibling_worker_lost(django_app, one_process_two_threads):
+    """A hard limit kills the whole process: the other task in it is lost too
+    (Celery prefork has one task per process, so this is Burmese-only)."""
+    t = _tasks()
+    sibling = t.sleep_for.delay(30)
+    time.sleep(1)
+    limited = t.hard_limited.delay()
+    with pytest.raises(Exception) as ei:
+        limited.get(timeout=20)
+    assert type(ei.value).__name__ == "TimeLimitExceeded"
+    with pytest.raises(Exception) as ei:
+        sibling.get(timeout=10)
+    assert type(ei.value).__name__ == "WorkerLostError"
+
+
+def test_soft_time_limit_threads(django_app, one_process_two_threads):
+    """With several threads the limit is an async exception: it interrupts
+    Python code (here a busy loop), not a blocking C call."""
+    t = _tasks()
+    assert t.soft_limited_cpu.delay().get(timeout=10) == "soft"
+
+
+def test_sigquit_cold_requeues_acks_late(django_app, redis_client, tmp_path):
+    """SIGQUIT is a cold shutdown: running acks_late tasks go back on the queue
+    at once (not after the visibility timeout) and another worker runs them."""
+    t = _tasks()
+    first = start_burmese_worker(concurrency=2, log_path=tmp_path / "first.log")
+    try:
+        r = t.late_sleep.delay()
+        wait_for(lambda: redis_client.get(f"testapp:attempts:{r.id}") == b"1")
+        time.sleep(0.5)
+        os.kill(first.pid, signal.SIGQUIT)
+        assert first.wait(timeout=10) != 0
+    finally:
+        stop_worker(first)
+    assert redis_client.llen("celery") == 1
+    second = start_burmese_worker(concurrency=2, log_path=tmp_path / "second.log")
+    try:
+        assert r.get(timeout=20) == "done"
+    finally:
+        stop_worker(second)

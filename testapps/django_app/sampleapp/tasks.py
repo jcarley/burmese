@@ -159,3 +159,108 @@ def custom_call(self, retry):
     if retry:
         raise self.retry(countdown=60)
     return [self.request.id, self.request.retries]
+
+
+def _attempt(task_id):
+    """How many times task ``task_id`` has started (1 on the first run)."""
+    r = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+    return r.incr(f"testapp:attempts:{task_id}")
+
+
+@shared_task(bind=True, acks_late=True, reject_on_worker_lost=True)
+def late_dies_once(self):
+    if _attempt(self.request.id) == 1:
+        os._exit(1)
+    return "survived"
+
+
+@shared_task(rate_limit="60/m")
+def rate_limited():
+    return time.time()
+
+
+def _mark_ran(task_id):
+    redis.Redis.from_url(settings.CELERY_BROKER_URL).set(f"testapp:ran:{task_id}", 1)
+
+
+@shared_task(bind=True, acks_late=True)
+def late_dies(self):
+    _attempt(self.request.id)
+    os._exit(1)
+
+
+@shared_task(bind=True, ignore_result=True)
+def ignored(self):
+    _mark_ran(self.request.id)
+    return 1
+
+
+@shared_task(ignore_result=True, store_errors_even_if_ignored=True)
+def ignored_boom():
+    raise ValueError("stored")
+
+
+@shared_task(track_started=True)
+def tracked(seconds):
+    time.sleep(seconds)
+    return seconds
+
+
+@shared_task(bind=True)
+def ignores(self):
+    from celery.exceptions import Ignore
+
+    _mark_ran(self.request.id)
+    raise Ignore()
+
+
+@shared_task(bind=True, acks_late=True)
+def late_rejects_once(self):
+    from celery.exceptions import Reject
+
+    if _attempt(self.request.id) == 1:
+        raise Reject("not yet", requeue=True)
+    return "second"
+
+
+@shared_task
+def rejects():
+    from celery.exceptions import Reject
+
+    raise Reject("no", requeue=False)
+
+
+@shared_task(time_limit=2)
+def hard_limited():
+    time.sleep(30)
+
+
+@shared_task(soft_time_limit=1, time_limit=10)
+def soft_limited():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    try:
+        time.sleep(5)
+    except SoftTimeLimitExceeded:
+        return "soft"
+    return "not interrupted"
+
+
+@shared_task(soft_time_limit=1, time_limit=10)
+def soft_limited_cpu():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    end = time.monotonic() + 5
+    try:
+        while time.monotonic() < end:
+            pass
+    except SoftTimeLimitExceeded:
+        return "soft"
+    return "not interrupted"
+
+
+@shared_task(bind=True, acks_late=True)
+def late_sleep(self):
+    if _attempt(self.request.id) == 1:
+        time.sleep(30)
+    return "done"

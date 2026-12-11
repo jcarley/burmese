@@ -9,12 +9,13 @@
 
 import signal
 
-# First: a terminal's Ctrl-C (and a group-wide SIGTERM from systemd, tini -g or
+# First: a terminal's Ctrl-C or Ctrl-\ (and a group-wide SIGTERM from systemd, tini -g or
 # `kill -TERM -<pgid>`) reaches the whole process group, and only the
 # supervisor decides when to shut down. It stops children by draining them,
 # closing their socket (EOF), or SIGKILL.
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGQUIT, signal.SIG_IGN)  # Ctrl-\ reaches the group too
 
 import argparse  # noqa: E402
 import sys  # noqa: E402
@@ -35,12 +36,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return zygote_main(args.app, args.socket, args.loglevel)
 
-    from burmese._app import load_app, setup_logging
+    from burmese._app import load_app, setup_logging, task_options
     from burmese._child.worker import serve
 
     app = load_app(args.app)
     setup_logging(app, args.loglevel)
-    return serve(app, args.socket, args.worker_id, args.threads, tasks=sorted(app.tasks.keys()))
+    return serve(app, args.socket, args.worker_id, args.threads, tasks=sorted(app.tasks.keys()),
+                 options=task_options(app))
 
 
 if __name__ == "__main__":

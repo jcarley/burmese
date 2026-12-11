@@ -15,6 +15,7 @@
 //! fails with Celery's `WorkerLostError`.
 use crate::config::{StartMethod, WorkerConfig};
 use crate::ipc::{FrameReader, Inbound, Outbound, parse_outcome};
+use crate::options::TaskOptions;
 use crate::sizing::{MemoryLimit, self_rss_kib, system_memory_max};
 use async_trait::async_trait;
 use burmese_core::result::ExceptionInfo;
@@ -58,6 +59,10 @@ pub struct Job {
     pub kwargs: Map<String, Value>,
     /// The Celery request context (`self.request`).
     pub request: Value,
+    /// Hard time limit (seconds): the supervisor kills the worker process.
+    pub time_limit: Option<f64>,
+    /// Soft time limit (seconds): the child raises `SoftTimeLimitExceeded`.
+    pub soft_time_limit: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,12 @@ pub enum OutcomeState {
     Success,
     Failure,
     Retry,
+    /// The task raised `Ignore`: ack, store nothing.
+    Ignored,
+    /// The task raised `Reject`.
+    Rejected {
+        requeue: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +97,18 @@ impl Outcome {
                 exc_message: vec![Value::String(format!(
                     "Worker exited prematurely: {status}."
                 ))],
+                exc_module: "billiard.exceptions".into(),
+            },
+        )
+    }
+
+    /// Celery's outcome for a job killed at its hard time limit.
+    pub fn time_limit_exceeded(id: String, hard: f64) -> Self {
+        Self::failure(
+            id,
+            ExceptionInfo {
+                exc_type: "TimeLimitExceeded".into(),
+                exc_message: vec![Value::from(hard)],
                 exc_module: "billiard.exceptions".into(),
             },
         )
@@ -195,6 +218,8 @@ pub struct WorkerInfo {
 pub trait Executor: Send + Sync {
     /// Task names the app registered (from the zygote's hello).
     fn registered(&self) -> &HashSet<String>;
+    /// `task`'s delivery options (Celery's defaults for an unknown name).
+    fn options(&self, task: &str) -> TaskOptions;
     /// Waits until in-flight < concurrency and some accepting worker has a free thread.
     async fn acquire(&self) -> Box<dyn Slot>;
 }
@@ -203,6 +228,10 @@ pub trait Executor: Send + Sync {
 #[async_trait]
 pub trait Slot: Send {
     async fn run(self: Box<Self>, job: Job) -> Outcome;
+    /// The process the job will most likely run in (for `track_started`).
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 type Writer = mpsc::UnboundedSender<Vec<u8>>;
@@ -243,6 +272,8 @@ struct Conn {
     /// Reserved + in-flight jobs.
     used: usize,
     in_flight: HashMap<String, VecDeque<oneshot::Sender<Outcome>>>,
+    /// Jobs whose hard time limit killed this process, with the limit.
+    timed_out: HashMap<String, f64>,
     completed: u64,
     rss_kib: Option<u64>,
 }
@@ -267,6 +298,7 @@ struct State {
     started: bool,
     shutting_down: bool,
     tasks: Option<Vec<String>>,
+    options: Option<HashMap<String, TaskOptions>>,
     /// The zygote process we spawned, while it's alive.
     zygote_pid: Option<u32>,
     /// Its control connection, once it said hello. Dropping it closes the socket.
@@ -309,6 +341,7 @@ struct Inner {
 pub struct ProcessPool {
     inner: Arc<Inner>,
     registered: HashSet<String>,
+    options: HashMap<String, TaskOptions>,
 }
 
 impl ProcessPool {
@@ -356,6 +389,7 @@ impl ProcessPool {
         let mut pool = Self {
             inner,
             registered: HashSet::new(),
+            options: HashMap::new(),
         };
         match cfg.start_method {
             StartMethod::Fork => spawn_zygote(&pool.inner).await?,
@@ -370,6 +404,7 @@ impl ProcessPool {
             }
         }
         pool.registered = st.tasks.clone().unwrap_or_default().into_iter().collect();
+        pool.options = st.options.clone().unwrap_or_default();
         drop(st);
         Ok(pool)
     }
@@ -477,6 +512,10 @@ impl Executor for ProcessPool {
         &self.registered
     }
 
+    fn options(&self, task: &str) -> TaskOptions {
+        self.options.get(task).cloned().unwrap_or_default()
+    }
+
     async fn acquire(&self) -> Box<dyn Slot> {
         let permit = self
             .inner
@@ -522,10 +561,15 @@ impl Drop for PoolSlot {
 
 #[async_trait]
 impl Slot for PoolSlot {
+    fn pid(&self) -> Option<u32> {
+        let st = self.inner.lock();
+        self.conn.and_then(|id| st.conns.get(&id)).map(|c| c.pid)
+    }
+
     async fn run(mut self: Box<Self>, job: Job) -> Outcome {
         let inner = self.inner.clone();
         let mut frame = Some(Outbound::Run { job: &job }.encode());
-        let rx = loop {
+        let (mut rx, conn_id) = loop {
             let notified = inner.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -549,8 +593,9 @@ impl Slot for PoolSlot {
                     // A closed writer means the socket is closing: the EOF
                     // handler fails this job with WorkerLostError.
                     let _ = conn.tx.send(frame.take().expect("sent once"));
-                    self.conn = None; // the reservation now belongs to the in-flight job
-                    break rx;
+                    // The reservation now belongs to the in-flight job.
+                    let conn_id = self.conn.take().expect("bound above");
+                    break (rx, conn_id);
                 }
                 // The reserved worker died or is draining: move to another one.
                 self.release(&mut st);
@@ -561,9 +606,19 @@ impl Slot for PoolSlot {
             }
             notified.await;
         };
-        rx.await
-            .unwrap_or_else(|_| Outcome::worker_lost(job.id.clone(), ExitStatus::Unknown))
+        if let Some(hard) = job.time_limit {
+            let limit = Duration::try_from_secs_f64(hard).unwrap_or(Duration::ZERO);
+            match tokio::time::timeout(limit, &mut rx).await {
+                Ok(r) => return r.unwrap_or_else(|_| lost(&job)),
+                Err(_) => inner.hard_limit_exceeded(conn_id, &job, hard),
+            }
+        }
+        rx.await.unwrap_or_else(|_| lost(&job))
     }
+}
+
+fn lost(job: &Job) -> Outcome {
+    Outcome::worker_lost(job.id.clone(), ExitStatus::Unknown)
 }
 
 impl Inner {
@@ -598,6 +653,27 @@ impl Inner {
             .max_by_key(|(_, c)| (threads - c.used, Reverse(c.worker_id)))?;
         conn.used += 1;
         Some(*id)
+    }
+
+    /// `job` outlived its hard limit: kill its process. Its EOF handler then
+    /// fails it with `TimeLimitExceeded` (and its siblings with `WorkerLostError`).
+    fn hard_limit_exceeded(&self, conn_id: u64, job: &Job, hard: f64) {
+        let mut st = self.lock();
+        let Some(conn) = st.conns.get_mut(&conn_id) else {
+            return; // the process is gone already; its EOF handler resolves the job
+        };
+        if !conn.in_flight.contains_key(&job.id) {
+            return; // it finished as the limit hit: its outcome is on the way
+        }
+        conn.timed_out.insert(job.id.clone(), hard);
+        let pid = conn.pid;
+        drop(st);
+        tracing::error!(
+            "Hard time limit ({hard}s) exceeded for {}[{}]",
+            job.task,
+            job.id
+        );
+        send_kill(pid);
     }
 
     /// After cancellation no EOF handler runs: resolve every job still in flight.
@@ -725,6 +801,7 @@ impl Inner {
         &self,
         pid: u32,
         tasks: Vec<String>,
+        options: Option<HashMap<String, TaskOptions>>,
         rss_kib: Option<u64>,
         tx: Writer,
     ) -> bool {
@@ -738,6 +815,9 @@ impl Inner {
         }
         st.zygote = Some(ZygoteConn { pid, tx });
         st.tasks.get_or_insert(tasks);
+        if st.options.is_none() {
+            st.options = options;
+        }
         drop(st);
         self.notify();
         true
@@ -803,6 +883,7 @@ impl Inner {
         wid: usize,
         pid: u32,
         tasks: Option<Vec<String>>,
+        options: Option<HashMap<String, TaskOptions>>,
         rss_kib: Option<u64>,
         tx: Writer,
     ) -> Option<u64> {
@@ -830,6 +911,9 @@ impl Inner {
         if let Some(tasks) = tasks {
             st.tasks.get_or_insert(tasks);
         }
+        if st.options.is_none() {
+            st.options = options;
+        }
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut conn = Conn {
             worker_id: wid,
@@ -838,6 +922,7 @@ impl Inner {
             draining: false,
             used: 0,
             in_flight: HashMap::new(),
+            timed_out: HashMap::new(),
             completed: 0,
             rss_kib: None,
         };
@@ -921,7 +1006,7 @@ impl Inner {
 
     /// A worker's socket closed: it exited. Fails its in-flight jobs and replaces it.
     async fn on_worker_eof(self: &Arc<Self>, conn_id: u64) {
-        let (wid, pid, jobs, completed) = {
+        let (wid, pid, jobs, completed, timed_out) = {
             let mut st = self.lock();
             let Some(conn) = st.conns.remove(&conn_id) else {
                 return;
@@ -935,7 +1020,13 @@ impl Inner {
             {
                 st.phases[wid] = Phase::Exiting { pid: conn.pid };
             }
-            (wid, conn.pid, conn.in_flight, conn.completed)
+            (
+                wid,
+                conn.pid,
+                conn.in_flight,
+                conn.completed,
+                conn.timed_out,
+            )
         };
         self.notify(); // slots reserved on it move elsewhere
         let status = tokio::time::timeout(
@@ -955,7 +1046,11 @@ impl Inner {
         }
         for (id, senders) in lost {
             for tx in senders {
-                let _ = tx.send(Outcome::worker_lost(id.clone(), status));
+                let outcome = match timed_out.get(&id) {
+                    Some(&hard) => Outcome::time_limit_exceeded(id.clone(), hard),
+                    None => Outcome::worker_lost(id.clone(), status),
+                };
+                let _ = tx.send(outcome);
             }
         }
         let mut st = self.lock();
@@ -1332,8 +1427,9 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
             pid,
             tasks,
             rss_kib,
+            options,
         }) => {
-            if !inner.on_zygote_hello(pid, tasks, rss_kib, tx) {
+            if !inner.on_zygote_hello(pid, tasks, options, rss_kib, tx) {
                 return;
             }
             while let Some(frame) = next_frame(&cancel, &mut frames).await {
@@ -1357,8 +1453,10 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
             pid,
             tasks,
             rss_kib,
+            options,
         }) => {
-            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, rss_kib, tx) else {
+            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, options, rss_kib, tx)
+            else {
                 return;
             };
             while let Some(frame) = next_frame(&cancel, &mut frames).await {
@@ -1483,7 +1581,7 @@ mod tests {
 
     fn hello(inner: &Inner, pid: u32) -> Option<u64> {
         let (tx, _rx) = mpsc::unbounded_channel();
-        inner.on_worker_hello(0, pid, None, None, tx)
+        inner.on_worker_hello(0, pid, None, None, None, tx)
     }
 
     fn exits_within(child: &mut std::process::Child, limit: Duration) -> bool {

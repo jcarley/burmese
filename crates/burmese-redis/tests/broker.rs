@@ -2,7 +2,7 @@
 //!
 //! Needs a Redis at `BURMESE_TEST_REDIS_URL` (default `redis://localhost:6379/15`; `make up`).
 //! Every test FLUSHDBs, so tests are serialized with a global mutex.
-use burmese_core::traits::Broker;
+use burmese_core::traits::{Broker, DeliveryTag};
 use burmese_redis::{RedisBroker, RedisConfig, brpop_keys};
 use redis::AsyncCommands;
 use serde_json::Value;
@@ -481,4 +481,48 @@ async fn publisher_pushes_like_a_producer_and_lengths_count_every_priority() {
         .unwrap()
         .unwrap();
     assert_eq!(d.message.task, "sampleapp.tasks.add");
+}
+
+/// The `add` fixture with its own task id and delivery tag.
+fn add_message(id: &str) -> String {
+    let mut v: Value = serde_json::from_str(&fixture("messages/add.json")).unwrap();
+    v["headers"]["id"] = Value::from(id);
+    v["properties"]["delivery_tag"] = Value::from(format!("tag-{id}"));
+    v.to_string()
+}
+
+#[tokio::test]
+async fn requeue_goes_to_the_back_and_is_redelivered() {
+    let (_g, broker, mut c) = setup().await;
+    let q = qs(&["celery"]);
+    let _: () = c.lpush("celery", add_message("a")).await.unwrap();
+    let _: () = c.lpush("celery", add_message("b")).await.unwrap();
+    let a = broker
+        .receive(&q, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.message.id, "a");
+    broker.requeue(&a.tag).await.unwrap();
+    assert_eq!(c.hlen::<_, usize>("unacked").await.unwrap(), 0);
+    let next = broker
+        .receive(&q, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.message.id, "b", "requeued message must go to the back");
+    let again = broker
+        .receive(&q, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.message.id, "a");
+    assert!(again.message.delivery_info.redelivered);
+}
+
+#[tokio::test]
+async fn requeue_of_unknown_tag_is_noop() {
+    let (_g, broker, mut c) = setup().await;
+    broker.requeue(&DeliveryTag("nope".into())).await.unwrap();
+    assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
 }
