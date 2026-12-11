@@ -90,6 +90,14 @@ pub trait ResultBackend: Send + Sync {
     /// Store a result (never overwriting SUCCESS) and notify waiters.
     async fn store(&self, meta: &ResultMeta) -> Result<StoreOutcome, BackendError>;
     async fn get(&self, task_id: &str) -> Result<Option<ResultMeta>, BackendError>;
+    /// Waits until `task_id`'s stored state is ready (`TaskState::is_ready`), as
+    /// a Celery client's `.get()` does by subscribing. `None` on timeout;
+    /// `timeout: None` waits forever.
+    async fn wait(
+        &self,
+        task_id: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Option<ResultMeta>, BackendError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,10 +18,10 @@ async-trait = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+futures-util = "0.3"
 
 [dev-dependencies]
 burmese-core = { workspace = true, features = ["testing"] }
-futures-util = "0.3"
 tokio = { workspace = true }
 serde_json = { workspace = true }
 

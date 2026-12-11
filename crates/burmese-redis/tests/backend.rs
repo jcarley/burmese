@@ -682,3 +682,77 @@ async fn worker_registry_lists_live_workers() {
     // The expired heartbeat is gone, as is the deregistered worker.
     assert_eq!(s.workers().await.unwrap(), vec![w("a@h")]);
 }
+
+#[tokio::test]
+async fn wait_returns_ready_meta_published_later() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let writer = RedisResultBackend::connect(cfg()).await.unwrap();
+    let store = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer
+            .store(&ResultMeta::success("w".into(), json!(1), Utc::now()))
+            .await
+            .unwrap();
+    });
+    let got = backend
+        .wait("w", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().result, json!(1));
+    store.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_finds_result_stored_before_subscribe() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    backend
+        .store(&ResultMeta::success("s".into(), json!(2), Utc::now()))
+        .await
+        .unwrap();
+    let got = backend
+        .wait("s", Some(Duration::from_millis(500)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().result, json!(2));
+}
+
+#[tokio::test]
+async fn wait_skips_retry_state() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let writer = RedisResultBackend::connect(cfg()).await.unwrap();
+    writer
+        .store(&ResultMeta::retry(
+            "r".into(),
+            exc("RuntimeError", "x"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let store = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer
+            .store(&ResultMeta::success("r".into(), json!(3), Utc::now()))
+            .await
+            .unwrap();
+    });
+    let got = backend
+        .wait("r", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().status, TaskState::Success);
+    store.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_times_out_with_none() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let got = backend
+        .wait("t", Some(Duration::from_millis(300)))
+        .await
+        .unwrap();
+    assert!(got.is_none());
+}

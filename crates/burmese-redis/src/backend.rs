@@ -2,17 +2,21 @@
 //!
 //! Celery clients wait on a result by `SUBSCRIBE`-ing to the key, so every write is
 //! also a `PUBLISH` of the same JSON (as Celery's own Redis backend does).
-use crate::RedisConfig;
+use crate::{DEFAULT_SOCKET_TIMEOUT, RedisConfig};
 use async_trait::async_trait;
 use burmese_core::result::ResultMeta;
 use burmese_core::state::TaskState;
 use burmese_core::traits::{BackendError, ResultBackend, StoreOutcome};
+use futures_util::StreamExt;
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
 use serde_json::Value;
+use std::time::Duration;
+use tokio::time::Instant;
 
 pub struct RedisResultBackend {
     cfg: RedisConfig,
+    client: redis::Client,
     conn: ConnectionManager,
 }
 
@@ -26,10 +30,10 @@ fn meta_key(task_id: &str) -> String {
 
 impl RedisResultBackend {
     pub async fn connect(cfg: RedisConfig) -> Result<Self, BackendError> {
-        let (_, conn) = crate::client::connect_manager(&cfg)
+        let (client, conn) = crate::client::connect_manager(&cfg)
             .await
             .map_err(redis_err)?;
-        Ok(Self { cfg, conn })
+        Ok(Self { cfg, client, conn })
     }
 }
 
@@ -77,5 +81,63 @@ impl ResultBackend for RedisResultBackend {
         ResultMeta::from_json(&v)
             .map(Some)
             .map_err(|e| BackendError::Message(e.to_string()))
+    }
+
+    async fn wait(
+        &self,
+        task_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Option<ResultMeta>, BackendError> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        // Subscribe first, then GET: a result stored in between is found by the
+        // GET, one stored after it is PUBLISHed to us (Celery's ResultConsumer).
+        let mut pubsub = bounded(
+            self.cfg.socket_connect_timeout,
+            self.client.get_async_pubsub(),
+        )
+        .await?;
+        bounded(self.cfg.socket_timeout, pubsub.subscribe(meta_key(task_id))).await?;
+        let mut messages = pubsub.on_message();
+        // A PUBLISH lost to a reconnect is caught by the next GET.
+        let recheck = self.cfg.socket_timeout.unwrap_or(DEFAULT_SOCKET_TIMEOUT);
+        loop {
+            if let Some(meta) = self.get(task_id).await?
+                && meta.status.is_ready()
+            {
+                return Ok(Some(meta));
+            }
+            let slice = match deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    left.min(recheck)
+                }
+                None => recheck,
+            };
+            match tokio::time::timeout(slice, messages.next()).await {
+                Ok(Some(_)) | Err(_) => {} // a new state, or time to recheck: GET again
+                Ok(None) => {
+                    return Err(BackendError::Message(
+                        "redis: result subscription closed".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// `f`, failing with a timeout error after `limit` (`None`: no limit).
+async fn bounded<T>(
+    limit: Option<Duration>,
+    f: impl Future<Output = redis::RedisResult<T>>,
+) -> Result<T, BackendError> {
+    match limit {
+        Some(l) => tokio::time::timeout(l, f)
+            .await
+            .map_err(|_| BackendError::Message("redis: timed out".into()))?
+            .map_err(redis_err),
+        None => f.await.map_err(redis_err),
     }
 }
