@@ -1,0 +1,319 @@
+# Burmese
+
+Burmese is a Rust worker for [Celery](https://docs.celeryq.dev/) apps. Start
+`burmese -A proj worker` where you ran `celery -A proj worker`. Your tasks,
+your `.delay()` calls and your `AsyncResult(...).get()` keep working, with no
+code changes.
+
+Why use it:
+
+- **Less memory per task slot.** Celery's prefork pool runs one process per
+  concurrent task. Burmese runs *M processes × N threads*. They are forked from
+  one preloaded, `gc.freeze()`d copy of your app, and a process that grows too
+  large is recycled gracefully. Memory-limited containers stop getting
+  OOM-killed.
+- **Wire-compatible with Celery.** Burmese reads and writes Celery's message
+  protocol (v2, JSON) and result format on Redis. Celery workers and Burmese
+  workers can share the same queues.
+- **A built-in dashboard** in the Django admin: tasks, queues and workers, plus
+  retry and delete for failed tasks.
+
+Redis is the only broker and the only result backend.
+
+> **Status: early.** The worker is usable against existing Celery apps. Your
+> code still imports `celery`, which Burmese uses to find your tasks. A
+> drop-in `burmese` Python API, workflows (chains, groups, chords) and a
+> built-in scheduler are planned. See [What isn't supported yet](#what-isnt-supported-yet).
+
+## Requirements
+
+- Linux or macOS (no Windows)
+- Python 3.10+
+- Celery 5.3+ installed in your app's environment (tested with 5.3.6 and 5.7)
+- Redis 6.0+ as both broker and result backend (`redis://` or `rediss://`)
+- A Rust toolchain to build from source (Burmese isn't on PyPI yet)
+- Django 5.0+, only if you want the dashboard
+
+## Installation
+
+Install Burmese into the virtualenv your Celery app runs in:
+
+```sh
+pip install /path/to/burmese              # builds the Rust extension with maturin
+pip install "/path/to/burmese[django]"    # also pulls in Django, for the dashboard
+```
+
+This installs the `burmese` command.
+
+## Quick start
+
+Take an ordinary Celery app:
+
+```python
+# proj/celery.py
+from celery import Celery
+
+app = Celery("proj", broker="redis://localhost:6379/0", backend="redis://localhost:6379/0")
+
+@app.task
+def add(x, y):
+    return x + y
+```
+
+Run Burmese in place of `celery worker`:
+
+```sh
+burmese -A proj worker -l info
+```
+
+Send tasks exactly as before. Burmese runs them and stores the results:
+
+```python
+>>> from proj.celery import add
+>>> add.delay(2, 3).get(timeout=10)
+5
+```
+
+`-A` takes the same values as `celery -A`: a module (`proj`) or `module:attribute` (`proj.celery:app`).
+
+### In a Django project
+
+Use Celery's standard Django setup:
+
+```python
+# proj/celery.py
+import os
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "proj.settings")
+
+app = Celery("proj")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.autodiscover_tasks()
+```
+
+```python
+# proj/__init__.py
+from .celery import app as celery_app
+
+__all__ = ("celery_app",)
+```
+
+```python
+# proj/settings.py
+CELERY_BROKER_URL = "redis://localhost:6379/0"
+CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
+```
+
+Then run from the project directory:
+
+```sh
+burmese -A proj worker -l info
+```
+
+## Running the worker
+
+```text
+burmese -A APP worker [-Q QUEUES] [-c N] [--processes M] [--threads N]
+                      [--start-method fork|spawn] [-n NAME] [-l LEVEL]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `-Q`, `--queues` | Comma-separated queues. Default: every queue in `task_queues`, else `task_default_queue` (`celery`). |
+| `-c`, `--concurrency` | Total tasks running at once on this worker, as in Celery. Default: `worker_concurrency`, else processes × threads. |
+| `--processes` | Worker processes. Default: the container's CPU limit (cgroup v2), else the CPU count. |
+| `--threads` | Threads per process. Default: `ceil(concurrency / processes)`, else 8. |
+| `--start-method` | `fork` (default) forks workers from the preloaded app. `spawn` starts each fresh, for code that isn't fork-safe. |
+| `-n`, `--hostname` | Node name, e.g. `worker1@%h`. Default: `burmese@<host>`. Give every worker on a host its own name. |
+| `-l`, `--loglevel` | `DEBUG`, `INFO`, `WARNING` (default, as Celery) or `ERROR`. |
+
+### Choosing processes and threads
+
+Burmese suits I/O-bound tasks (HTTP calls, email, database work): one process
+runs many of them at once. Some sensible settings:
+
+- **Mostly I/O-bound** (the usual case): keep the defaults, or set `-c` and let
+  Burmese split it, e.g. `-c 32` on a 4-CPU container gives 4 processes × 8 threads.
+- **CPU-heavy tasks:** run a separate worker for their queue with
+  `--threads 1`. Each task then gets its own process, as with Celery's prefork pool.
+- **Tasks that aren't thread-safe:** also `--threads 1`.
+
+### Memory limits
+
+After each task, a worker process whose peak memory is over the limit
+finishes its running tasks, exits, and is replaced by a fresh fork. The limit
+is `worker_max_memory_per_child` (KiB) if you set it. Otherwise, inside a
+cgroup v2 memory limit, it is about 80% of the container's memory divided
+across the processes. `worker_max_tasks_per_child` recycles the same way.
+
+### Stopping
+
+The first SIGTERM or SIGINT is a warm shutdown: Burmese stops taking messages,
+gives back tasks waiting for their ETA, and waits for running tasks. A second
+signal is a cold shutdown: running tasks are killed and fail with
+`WorkerLostError`. In a container, run under an init (`docker run --init`,
+`tini`).
+
+## Writing tasks
+
+Write tasks with Celery's own API. Burmese finds them in your app's task
+registry, the same way `celery worker` does.
+
+```python
+from celery import shared_task
+from celery.utils.log import get_task_logger
+
+logger = get_task_logger(__name__)
+
+
+@shared_task
+def add(x, y):
+    return x + y
+
+
+@shared_task(bind=True, max_retries=3)
+def fetch(self, url):
+    try:
+        return http_get(url)
+    except TimeoutError as exc:
+        # Republished with the same task id; runs again in 30 s.
+        raise self.retry(exc=exc, countdown=30)
+
+
+@shared_task
+def send_welcome(user_id):
+    logger.info("sending welcome email to %s", user_id)
+    ...
+```
+
+### What works
+
+- `@app.task`, `@shared_task`, `bind=True`, `name=`, and custom `base=` Task
+  classes. The hooks `before_start`, `on_success`, `on_failure`, `on_retry`
+  and `after_return` run as under Celery.
+- Calling a task: `.delay()`, `.apply_async()` with `countdown`, `eta`,
+  `expires`, `queue` and `priority`, and `send_task()`. These still go through
+  Celery's client code.
+- Results: `AsyncResult.get()`, `.state`, `.result`, `.traceback`. A
+  successful task stores `SUCCESS` and its return value; an exception stores
+  `FAILURE` with its traceback.
+- Retries: `self.retry()` with `countdown`, `eta`, `exc` and `max_retries`.
+  The task shows as `RETRY` until it runs again.
+- `expires`: an expired task isn't run and is stored as `REVOKED`.
+- Priorities, with Celery's Redis priority steps.
+- `self.request` (id, retries, args and so on) and `current_task`.
+- Task logging with `get_task_logger`, formatted as Celery does.
+- Django: database connections are closed before and after each task
+  (`close_old_connections()`), as Celery does.
+
+### Rules for tasks under Burmese
+
+- **Assume thread-safety.** Several tasks run at once as threads of one
+  process. Module-level state they change (caches, counters, client objects)
+  must be thread-safe, or use thread-local storage. Most HTTP, database and
+  email clients are already fine. If a task can't be made safe, run its queue
+  with `--threads 1`.
+- **Don't start threads or open connections at import time.** Your app is
+  imported once and then forked. Open clients lazily, inside tasks or on first use.
+- **Arguments and return values must be JSON.** Burmese accepts only Celery's
+  JSON serializer. Messages using pickle, msgpack or compression are acked and
+  dropped, as Celery does with a message it can't decode.
+- **Keep ETAs shorter than `visibility_timeout`** (default 1 hour), as with
+  Celery on Redis. A message held longer can be delivered twice.
+
+## The dashboard (Django admin)
+
+```python
+# settings.py
+INSTALLED_APPS = [
+    ...
+    "burmese.contrib.django",
+]
+```
+
+Run `python manage.py migrate`. It creates no tables, only two permissions.
+The admin then shows **Burmese → Tasks**:
+
+- **Tasks**: queued, scheduled, running, succeeded, failed, retried and
+  revoked, each with its arguments, result or traceback, worker, and times.
+  "Live poll" reloads every 3 s.
+- **Queues**: how many messages wait in each queue, and how many workers
+  consume it.
+- **Workers**: live Burmese workers, with pid, processes × threads, queues
+  and last heartbeat. Running tasks whose worker died are marked "(worker gone)".
+- **Retry** and **Delete** for failed tasks. Retry sends the original message
+  again, with the same task id. Delete removes the dashboard's record only;
+  the Celery result stays.
+
+Superusers see everything. Other staff need `burmese.view_task` to look and
+`burmese.change_task` to retry or delete. The dashboard uses Celery's current
+app. Set `BURMESE_CELERY_APP = "proj.celery:app"` to choose another.
+
+Tasks run by real Celery workers show in reduced form: final state, result or
+error, labelled "run by a Celery worker". Celery workers aren't listed on the
+Workers page.
+
+## Running alongside Celery
+
+Burmese and Celery processes can share the same Redis and queues:
+
+- Celery clients send tasks that Burmese workers run.
+- Celery workers and Burmese workers consume the same queue without losing or
+  duplicating messages, and messages from a crashed worker of either kind are
+  restored.
+- Results are stored in Celery's format, so `AsyncResult` works whichever
+  worker ran the task.
+
+This lets you move one queue at a time. Route pickle or compressed messages
+to queues that only Celery consumes.
+
+## What isn't supported yet
+
+Burmese logs a startup warning when your app uses something it doesn't
+handle. Planned, roughly in order:
+
+- **Task options:** `acks_late`, `reject_on_worker_lost`, `time_limit`,
+  `soft_time_limit`, `rate_limit`, `track_started`, `ignore_result` and
+  prefetch tuning. For now tasks are acked early and never time- or rate-limited.
+- **A native Python API** (`from burmese import Celery, shared_task`), so
+  Celery can be uninstalled.
+- **Workflows:** `chain`, `group`, `chord`, `link` / `link_error`. A task
+  carrying a workflow still runs, but the workflow isn't followed, with a
+  warning in the log.
+- **Periodic tasks:** a built-in scheduler that reads `beat_schedule`, with
+  schedules editable from the admin. Until then, keep running `celery beat`.
+- **Operations:** `celery inspect` / `celery control` (including revoke),
+  task events for Flower, and Celery signals (`task_prerun`, `task_failure`, ...).
+
+Also not supported: brokers or result backends other than Redis, Redis
+Sentinel and Unix sockets, `global_keyprefix`, serializers other than JSON,
+and Windows.
+
+See [`docs/operations.md`](docs/operations.md) for which `app.conf` settings
+are honored, timeouts, delivery details and production notes.
+
+## Development
+
+```sh
+make up          # start Redis for tests (Docker)
+make dev         # create .venv with uv, install deps, build the extension
+make test        # Rust and Python test suites
+make lint        # cargo fmt --check and clippy
+```
+
+The repository is a Cargo workspace plus a maturin-built Python package:
+
+| Path | What it is |
+| --- | --- |
+| `crates/burmese-core` | Message protocol, task states, and the broker / result / store traits |
+| `crates/burmese-redis` | The Redis implementations (the only crate that talks to Redis) |
+| `crates/burmese-worker` | Supervisor, consumer, and the process × thread pool |
+| `crates/burmese-py` | PyO3 extension (`burmese._native`) |
+| `python/burmese` | CLI, task runner and the Django dashboard |
+| `testapps/django_app` | Sample Django + Celery project used by the tests |
+
+Try the sample app's worker with
+`cd testapps/django_app && ../../.venv/bin/burmese -A proj worker -l info`.
+The roadmap is in
+[`docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md`](docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md).
