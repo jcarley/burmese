@@ -1,13 +1,29 @@
 # Burmese roadmap: feature order and iterations
 
 Date: 2026-12-09
-Status: draft for approval (builder check done)
+Status: approved; iterations 0–3 done (see Progress)
 
 ## Intent
 
 Burmese is a Rust replacement for Celery, Redis-only, that Python users adopt without rewriting their code. This document puts Celery's feature surface into an ordered set of iterations. Each iteration ends with something that runs and can be checked, and each builds on the Rust core rather than on Celery internals.
 
 **The first useful moment:** an existing, unmodified Celery app keeps calling `.delay()`. A Burmese worker, started in place of `celery worker`, consumes and runs those tasks. The app's `AsyncResult(...).get()` returns the right values. A basic Django-admin page shows each task being queued, running, and finishing as succeeded, failed or requeued.
+
+## Progress
+
+Update this table, and the status line under each iteration, when an iteration is finished.
+
+| Iteration | Status | Landed in |
+| --- | --- | --- |
+| 0. Foundations | Done | before `870701b` |
+| 1. Worker MVP | Done | before `870701b` |
+| 2. Dashboard v1 | Done | `870701b` |
+| 3. Dashboard v2 | Done | `d2cfa50` |
+| 4. Task options and reliability | Next | |
+| 5. Python package as a drop-in | Not started | |
+| 6. Workflows (canvas) | Not started | |
+| 7. Built-in scheduler | Not started | |
+| 8. Celery operational compatibility | Not started | |
 
 ## Goals
 
@@ -119,6 +135,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 
 ### Iteration 0: Foundations
 
+**Status: done.**
+
 - Restructure the repo into the layout above. Set up maturin, so `pip install -e .` / `maturin develop` builds and imports `burmese`.
 - `testapps/django_app`: a Django 5 project wired with **real Celery** the standard way (`proj/celery.py`, `CELERY_`-prefixed settings, `autodiscover_tasks`, `@shared_task`), with a handful of sample tasks: success, raises an exception, calls `self.retry()`, sleeps.
 - Test harness: Rust unit tests; a Python integration suite (pytest) that runs against the compose Redis; Makefile targets for both.
@@ -126,6 +144,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - **Done when:** `make up && make test` passes on a clean checkout, and the test app runs end to end with a real `celery worker`.
 
 ### Iteration 1: Worker MVP (interop with an existing Celery app)
+
+**Status: done.**
 
 - `burmese-core`:
   - Protocol v2 envelope and body types; JSON serializer with kombu's special-type encoding (`__type__` datetime, etc.).
@@ -152,6 +172,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 
 ### Iteration 2: Dashboard v1 (basic task view)
 
+**Status: done** (`870701b`).
+
 - `burmese-py` exposes read-only query functions over `TaskStateStore` and the broker. "Queued" comes from reading the queue lists through the `Broker` trait, because a Celery client records nothing else.
 - `burmese.contrib.django`:
   - Custom admin views (via `AdminSite.get_urls`, with a placeholder admin entry, following the django-rq pattern).
@@ -163,6 +185,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 
 ### Iteration 3: Dashboard v2 (operations views)
 
+**Status: done** (`d2cfa50`).
+
 - Worker registry: heartbeat records written by each worker through the store, holding hostname, pid, concurrency, queues and last seen.
 - Views:
   - Queues with their lengths.
@@ -173,6 +197,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - **Done when:** these views reflect reality while the test app runs load across two Burmese workers.
 
 ### Iteration 4: Task options and reliability
+
+**Status: next.**
 
 - `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout`, `ignore_result`, `track_started` (`STARTED`).
 - `soft_time_limit` (`SoftTimeLimitExceeded` raised in the task thread) and `time_limit` (kill the worker process; other in-flight tasks in it get `WorkerLostError`; documented, with `--threads 1` as the Celery-identical option).

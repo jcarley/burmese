@@ -13,7 +13,7 @@ Burmese is a Rust replacement for the Python background job runner [Celery](http
 - **Burmese ships with a built-in web UI**, which Celery lacks (Celery users reach for the separate Flower project). It's inspired by [Sidekiq's Web UI](https://github.com/sidekiq/sidekiq/wiki/Monitoring) from the Ruby/Rails world, but built as a **Django admin module** (`burmese.contrib.django`, added to `INSTALLED_APPS`) using custom admin views, since task data lives in Redis rather than Django models. The UI is Django-only for now; non-Django Celery apps get no UI. It must read through the Python package → PyO3 → core abstractions, never by querying Redis directly.
 - **Scheduled (periodic) jobs are built in**: no separate beat process or django-celery-beat-style package. The scheduler runs inside workers with a Redis lock so each run fires exactly once, schedules live in Redis, and they're editable at runtime from the admin module. Celery's `beat_schedule` config is accepted as input.
 - **Low memory per unit of concurrency is a core goal.** Celery's one-process-per-slot prefork OOMs memory-limited containers. Burmese runs tasks as M processes × N threads forked from a preloaded, `gc.freeze()`d zygote, with memory-based graceful recycling. Never spawn one fresh interpreter per slot. See `docs/research/2026-12-09-execution-model-memory.md`.
-- The feature roadmap and iteration order live in `docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md`.
+- The feature roadmap and iteration order live in `docs/superpowers/specs/2026-12-09-burmese-roadmap-design.md`. When an iteration lands, mark it done in that file's Progress table and in the status line under the iteration (with the commit).
 
 ## Current state
 
