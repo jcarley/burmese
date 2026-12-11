@@ -29,11 +29,16 @@ they stay zombies. Burmese deliberately doesn't reap arbitrary children itself
 child handling).
 
 Signals work as in Celery: the first SIGTERM/SIGINT is a warm shutdown
-(stop consuming, give ETA-held messages back, wait for running tasks), a
-second one is cold (kill the workers; their tasks fail with
-`WorkerLostError`). Children ignore SIGINT/SIGTERM, so a group-wide signal
-(`tini -g`, systemd `KillMode=control-group`, Ctrl-C) is handled once, by the
-supervisor.
+(stop consuming, give ETA- and rate-limit-held messages back, wait for
+running tasks). A second one, or SIGQUIT at any time, is cold: the workers
+are killed. Their early-acked tasks fail with `WorkerLostError`. Their
+`acks_late` tasks' messages go back on their queues at once, for another
+worker to run, as Celery 5.5+ leaves them for redelivery. (Celery 5.5+
+stores RETRY "cancelled by Celery" for an early-acked task it cancels; the
+message is already gone, so nothing would retry it, and Burmese stores
+`WorkerLostError` instead.) Children ignore SIGINT/SIGTERM/SIGQUIT, so a
+group-wide signal (`tini -g`, systemd `KillMode=control-group`, Ctrl-C,
+Ctrl-\\) is handled once, by the supervisor.
 
 ## Configuration read from `app.conf`
 
@@ -48,7 +53,11 @@ supervisor.
 | `worker_max_tasks_per_child`, `worker_max_memory_per_child` | A worker over either is drained (finishes its tasks) and re-forked. |
 | `worker_hijack_root_logger`, `worker_log_format`, `worker_task_log_format` | Task logging at `-l` level, below. |
 | `result_expires` | TTL of stored results, and of Burmese's own task records (`burmese:task:<id>`, kept in the broker's Redis; 1 day when results never expire). Records keep the last 8 KB of a traceback. |
-| `acks_late`, `reject_on_worker_lost`, `time_limit`, `soft_time_limit`, `rate_limit` (config, `task_annotations` or `@app.task(...)`) | **Ignored for now**, with a startup warning naming the tasks: tasks are acked early and never time-limited or rate-limited. |
+| `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout` (5.5+: `acks_on_failure`, `acks_on_timeout`), `ignore_result`, `store_errors_even_if_ignored`, `track_started` (config, `task_annotations` or `@app.task(...)`) | As Celery 5.7's worker. `acks_late` acks after the result is stored; a lost worker requeues the message only with `reject_on_worker_lost`, a hard time limit only when `acks_on_timeout` is off. `track_started` stores STARTED with `{pid, hostname}`. |
+| `time_limit`, `soft_time_limit`, `timelimit` message header | See [Time limits](#time-limits). The header wins over the task's option. |
+| `rate_limit`, `worker_disable_rate_limits` | Per task, per worker: kombu's token bucket (capacity 1). See [Delivery semantics](#delivery-semantics-worth-knowing). |
+| `worker_prefetch_multiplier`, `worker_disable_prefetch` | Accepted, no effect: Burmese never prefetches. See [Delivery semantics](#delivery-semantics-worth-knowing). |
+| `retry_on_worker_lost` (task option), `worker_soft_shutdown_timeout`, `worker_eta_task_limit` (Celery 5.5+) | **Not supported**; a startup warning names them when set. |
 | Celery signals (`task_prerun`, `task_failure`, `worker_process_init`, ...) | **Not sent yet**; a startup warning names the signals the app has receivers for. |
 
 ### Redis timeouts
@@ -95,7 +104,41 @@ container more memory, run fewer `--processes`, or set
   (within 30 s in all); what it can't is left for the sweep.
 - Early ack, as Celery's default: a message is acked when it is handed to a
   worker thread, so a task whose worker dies is not redelivered; it fails with
-  `WorkerLostError`.
+  `WorkerLostError`. `acks_late` tasks are acked after they finish.
+- **No prefetch.** A message is received only when a worker thread is free to
+  run it, as with Celery's `worker_disable_prefetch = True`. Celery's default
+  (`worker_prefetch_multiplier = 4`) reserves up to 4 × concurrency more
+  messages per worker; those wait behind long tasks, and after a crash they
+  wait for the visibility timeout. Burmese accepts the setting and ignores it.
+- **Rate-limited messages are held in memory, unacked,** like ETA messages,
+  until their task's bucket has a token. At most `concurrency` of them are
+  held at once; while that many are, the worker receives nothing more, so the
+  rest wait in Redis (other workers can take them).
+- **`Reject` and `Ignore` raised by a task.** `Ignore` acks and stores
+  nothing. `Reject(requeue=True)` puts an `acks_late` task's message at the
+  back of its queue (kombu's `reject(requeue=True)`); for an early-acked task
+  it does nothing more. `Reject(requeue=False)` stores FAILURE, as Celery 5.7
+  does (5.3 stores nothing). The dashboard keeps showing an ignored or
+  requeued task as started until it is received again.
+
+## Time limits
+
+- **Hard (`time_limit`):** the supervisor kills the task's worker process at
+  the limit, and the task fails with `TimeLimitExceeded`. A thread can't be
+  stopped, so with `--threads N > 1` the **other tasks running in that
+  process fail too**, with `WorkerLostError` (redelivered only under
+  `acks_late` + `reject_on_worker_lost`). `--threads 1` gives Celery's
+  behavior: one task per process. Task hooks (`on_failure`, `after_return`)
+  don't run for a hard timeout: Celery runs them in its main process, and
+  Burmese's supervisor doesn't load the app.
+- **Soft (`soft_time_limit`):** `SoftTimeLimitExceeded` is raised in the
+  task. With `--threads 1` the task runs on the process's main thread and the
+  limit comes as a signal, as in Celery, so it interrupts `time.sleep`,
+  socket reads and other blocking calls. With `--threads N > 1` it is raised
+  in the task's thread the next time that thread runs Python code: a task
+  blocked in a C call (a socket read, `time.sleep`) gets it only when the call
+  returns. Use a hard limit as the backstop, or `--threads 1` for tasks that
+  rely on the soft limit interrupting I/O.
 
 ## Task logging
 
