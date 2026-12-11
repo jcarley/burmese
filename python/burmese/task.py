@@ -238,6 +238,64 @@ class Task:
             _state.pop_task()
         return EagerResult(task_id, retval, state, traceback=tb, app=app)
 
+    def retry(self, args=None, kwargs=None, exc=None, throw=True, eta=None, countdown=None,
+              max_retries=None, **options: Any) -> Any:
+        """Republish this task (same id, ``retries + 1``) and raise ``Retry``
+        (Celery 5.7's ``Task.retry``). Past ``max_retries`` it raises ``exc``,
+        else ``MaxRetriesExceededError``."""
+        from burmese.exceptions import MaxRetriesExceededError, Reject
+
+        request = self.request
+        retries = request.retries + 1
+        if max_retries is not None:
+            self.override_max_retries = max_retries
+        max_retries = self.max_retries if max_retries is None else max_retries
+        if request.called_directly:
+            raise exc or Retry("Task can be retried", None)
+        if not eta and countdown is None:
+            countdown = self.default_retry_delay
+        args = request.args if args is None else args
+        kwargs = request.kwargs if kwargs is None else kwargs
+        if max_retries is not None and retries > max_retries:
+            if exc:
+                raise exc
+            raise MaxRetriesExceededError(
+                f"Can't retry {self.name}[{request.id}] args:{args} kwargs:{kwargs}",
+                task_args=args, task_kwargs=kwargs,
+            )
+        ret = Retry(exc=exc, when=eta or countdown, is_eager=request.is_eager)
+        if request.is_eager:
+            if throw:
+                raise ret
+            return ret
+        delivery_info = request.delivery_info or {}
+        hard, soft = request.timelimit or (None, None)
+        send = {
+            "queue": delivery_info.get("routing_key") if delivery_info.get("exchange") == "" else None,
+            "priority": delivery_info.get("priority"),
+            "expires": request.expires,
+            "time_limit": hard,
+            "soft_time_limit": soft,
+            "root_id": request.root_id,
+            "parent_id": request.parent_id,
+            "shadow": getattr(request, "shadow", None),
+            "origin": request.origin,
+            "properties_origin": request.origin,
+            "reply_to": request.reply_to,
+            "ignore_result": request.ignore_result or self.ignore_result,
+            **options,
+        }
+        try:
+            self._get_app().send_task(
+                self.name, args, kwargs, task_id=request.id, countdown=countdown, eta=eta,
+                retries=retries, task_type=self, **send,
+            )
+        except Exception as e:
+            raise Reject(e, requeue=False) from e
+        if throw:
+            raise ret
+        return ret
+
     def AsyncResult(self, task_id: str, **kwargs: Any) -> Any:  # noqa: N802 - Celery's name
         from burmese.result import AsyncResult
 

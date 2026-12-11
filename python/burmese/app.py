@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import os
+import random
 import socket
 import threading
 import uuid
@@ -292,7 +294,48 @@ class Celery:
 
 
 def _setup_autoretry(task: Task) -> None:
-    """Wrap ``run`` for ``autoretry_for`` (filled in with Task.retry)."""
+    """Wrap ``run`` for ``autoretry_for`` (Celery's ``add_autoretry_behaviour``)."""
+    from burmese.exceptions import Ignore, Retry
+
+    autoretry_for = tuple(getattr(task, "autoretry_for", ()) or ())
+    if not autoretry_for or hasattr(task, "_orig_run"):
+        return
+    dont_autoretry_for = tuple(getattr(task, "dont_autoretry_for", ()) or ())
+    retry_kwargs = getattr(task, "retry_kwargs", {}) or {}
+    retry_backoff = float(getattr(task, "retry_backoff", False))
+    retry_backoff_max = int(getattr(task, "retry_backoff_max", 600))
+    retry_jitter = getattr(task, "retry_jitter", True)
+
+    @functools.wraps(task.run)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return task._orig_run(*args, **kwargs)
+        except (Ignore, Retry):
+            raise
+        except dont_autoretry_for:
+            raise
+        except autoretry_for as exc:
+            attempt = dict(retry_kwargs)
+            if retry_backoff:
+                attempt["countdown"] = backoff_interval(
+                    int(max(1.0, retry_backoff)), task.request.retries, retry_backoff_max, retry_jitter
+                )
+            if hasattr(task, "override_max_retries"):
+                attempt["max_retries"] = task.override_max_retries
+            ret = task.retry(exc=exc, **attempt)
+            if hasattr(task, "override_max_retries"):
+                del task.override_max_retries
+            raise ret
+
+    task._orig_run, task.run = task.run, run
+
+
+def backoff_interval(factor: int, retries: int, maximum: int, full_jitter: bool = False) -> int:
+    """Celery's ``get_exponential_backoff_interval``."""
+    countdown = min(maximum, factor * (2**retries))
+    if full_jitter:
+        countdown = random.randrange(countdown + 1)
+    return max(0, countdown)
 
 
 def _saferepr(value: Any) -> str:
