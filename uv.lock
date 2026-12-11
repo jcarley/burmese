@@ -75,8 +75,10 @@ django = [
     { name = "django", version = "5.2.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "django", version = "6.1.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-test = [
+interop = [
     { name = "celery", extra = ["redis"] },
+]
+test = [
     { name = "django", version = "5.2.20", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "django", version = "6.1.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "psutil" },
@@ -87,14 +89,14 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "celery", extras = ["redis"], marker = "extra == 'test'", specifier = ">=5.3" },
+    { name = "celery", extras = ["redis"], marker = "extra == 'interop'", specifier = ">=5.3" },
     { name = "django", marker = "extra == 'django'", specifier = ">=5.0" },
     { name = "django", marker = "extra == 'test'", specifier = ">=5.0" },
     { name = "psutil", marker = "extra == 'test'" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "redis", marker = "extra == 'test'" },
 ]
-provides-extras = ["django", "test"]
+provides-extras = ["django", "test", "interop"]
 
 [[package]]
 name = "celery"
