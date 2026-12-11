@@ -4,7 +4,7 @@ import threading
 import time
 
 import pytest
-from celery.exceptions import SoftTimeLimitExceeded
+from burmese.exceptions import SoftTimeLimitExceeded
 
 from burmese._child.limits import soft_limit
 
@@ -67,3 +67,14 @@ def test_soft_limit_does_not_leak_into_next_job():
 def test_no_limit_is_noop():
     with soft_limit(None, "t", "id"):
         time.sleep(0.05)
+
+
+def test_soft_limit_raises_burmese_class_for_burmese_app():
+    import burmese.exceptions
+
+    def job():
+        with soft_limit(0.2, "t", "id", exc=burmese.exceptions.SoftTimeLimitExceeded):
+            _busy(5)
+
+    out = _in_thread(job)
+    assert type(out.get("error")) is burmese.exceptions.SoftTimeLimitExceeded

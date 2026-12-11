@@ -145,6 +145,7 @@ impl Publisher for MemoryBroker {
 #[derive(Default)]
 pub struct MemoryBackend {
     metas: Mutex<HashMap<String, ResultMeta>>,
+    stored: tokio::sync::Notify,
 }
 
 impl MemoryBackend {
@@ -167,11 +168,34 @@ impl ResultBackend for MemoryBackend {
             return Ok(StoreOutcome::SkippedAlreadySucceeded);
         }
         m.insert(meta.task_id.clone(), meta.clone());
+        drop(m);
+        self.stored.notify_waiters();
         Ok(StoreOutcome::Stored)
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<ResultMeta>, BackendError> {
         Ok(self.stored(task_id))
+    }
+
+    async fn wait(
+        &self,
+        task_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Option<ResultMeta>, BackendError> {
+        let ready = async {
+            loop {
+                // Register before checking, so a store in between isn't missed.
+                let notified = self.stored.notified();
+                if let Some(m) = self.stored(task_id).filter(|m| m.status.is_ready()) {
+                    return m;
+                }
+                notified.await;
+            }
+        };
+        Ok(match timeout {
+            Some(t) => tokio::time::timeout(t, ready).await.ok(),
+            None => Some(ready.await),
+        })
     }
 }
 
@@ -476,6 +500,59 @@ mod tests {
         );
         assert_eq!(be.stored("a").unwrap().status, TaskState::Success);
         assert_eq!(be.get("a").await.unwrap().unwrap().result, json!(5));
+    }
+
+    #[tokio::test]
+    async fn wait_returns_ready_meta_published_later() {
+        let be = std::sync::Arc::new(MemoryBackend::new());
+        let b2 = be.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            b2.store(&ResultMeta::success("w".into(), json!(1), Utc::now()))
+                .await
+                .unwrap();
+        });
+        let got = be.wait("w", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(got.unwrap().result, json!(1));
+    }
+
+    #[tokio::test]
+    async fn wait_finds_result_stored_before_subscribe() {
+        let be = MemoryBackend::new();
+        be.store(&ResultMeta::success("s".into(), json!(2), Utc::now()))
+            .await
+            .unwrap();
+        let got = be.wait("s", Some(Duration::from_millis(10))).await.unwrap();
+        assert_eq!(got.unwrap().result, json!(2));
+    }
+
+    #[tokio::test]
+    async fn wait_skips_retry_state() {
+        let be = std::sync::Arc::new(MemoryBackend::new());
+        let exc = crate::result::ExceptionInfo {
+            exc_type: "RuntimeError".into(),
+            exc_message: vec![json!("x")],
+            exc_module: "builtins".into(),
+        };
+        be.store(&ResultMeta::retry("r".into(), exc, None))
+            .await
+            .unwrap();
+        let b2 = be.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            b2.store(&ResultMeta::success("r".into(), json!(3), Utc::now()))
+                .await
+                .unwrap();
+        });
+        let got = be.wait("r", Some(Duration::from_secs(5))).await.unwrap();
+        assert_eq!(got.unwrap().status, TaskState::Success);
+    }
+
+    #[tokio::test]
+    async fn wait_times_out_with_none() {
+        let be = MemoryBackend::new();
+        let got = be.wait("t", Some(Duration::from_millis(20))).await.unwrap();
+        assert!(got.is_none());
     }
 
     #[tokio::test]

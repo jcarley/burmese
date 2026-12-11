@@ -32,8 +32,8 @@ import django  # noqa: E402
 
 django.setup()
 import redis  # noqa: E402
-from proj.celery import app  # noqa: E402
-from sampleapp import tasks  # noqa: E402
+from celery_peer.celery import app  # noqa: E402 - real Celery records the fixtures
+from celery_peer import tasks  # noqa: E402
 
 r = redis.Redis.from_url(REDIS_URL)
 

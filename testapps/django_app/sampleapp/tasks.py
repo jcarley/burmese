@@ -3,28 +3,12 @@ import sys
 import time
 
 import redis
-from billiard.util import register_after_fork
-from celery import Task, shared_task
-from celery.utils.log import get_task_logger
 from django.conf import settings
 
+from burmese import Task, shared_task
+from burmese.utils.log import get_task_logger
+
 _HOG = []
-
-
-class _AfterFork:
-    """Set by billiard's after-fork hooks (as kombu/celery register them)."""
-
-    ran = False
-
-
-_AFTER_FORK = _AfterFork()
-
-
-def _after_fork(obj):
-    obj.ran = True
-
-
-register_after_fork(_AFTER_FORK, _after_fork)
 
 
 @shared_task
@@ -107,11 +91,6 @@ def sys_exit(code):
 def log_info(msg):
     get_task_logger(__name__).info("task says %s", msg)
     return msg
-
-
-@shared_task
-def after_fork_ran():
-    return _AFTER_FORK.ran
 
 
 @shared_task
@@ -208,7 +187,7 @@ def tracked(seconds):
 
 @shared_task(bind=True)
 def ignores(self):
-    from celery.exceptions import Ignore
+    from burmese.exceptions import Ignore
 
     _mark_ran(self.request.id)
     raise Ignore()
@@ -216,7 +195,7 @@ def ignores(self):
 
 @shared_task(bind=True, acks_late=True)
 def late_rejects_once(self):
-    from celery.exceptions import Reject
+    from burmese.exceptions import Reject
 
     if _attempt(self.request.id) == 1:
         raise Reject("not yet", requeue=True)
@@ -225,7 +204,7 @@ def late_rejects_once(self):
 
 @shared_task
 def rejects():
-    from celery.exceptions import Reject
+    from burmese.exceptions import Reject
 
     raise Reject("no", requeue=False)
 
@@ -237,7 +216,7 @@ def hard_limited():
 
 @shared_task(soft_time_limit=1, time_limit=10)
 def soft_limited():
-    from celery.exceptions import SoftTimeLimitExceeded
+    from burmese.exceptions import SoftTimeLimitExceeded
 
     try:
         time.sleep(5)
@@ -248,7 +227,7 @@ def soft_limited():
 
 @shared_task(soft_time_limit=1, time_limit=10)
 def soft_limited_cpu():
-    from celery.exceptions import SoftTimeLimitExceeded
+    from burmese.exceptions import SoftTimeLimitExceeded
 
     end = time.monotonic() + 5
     try:

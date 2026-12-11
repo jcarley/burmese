@@ -9,7 +9,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from kombu.utils import json as kombu_json
+from conftest import needs_celery
 
 from burmese import _native
 
@@ -56,11 +56,11 @@ def worker_process_state():
     # load_app sets the process-global task_join_will_block, as a worker
     # process would. Keep it on for these tests (app() is cached, so load_app
     # runs once) and off for the rest of the session, whose tests call .get().
-    from celery._state import _set_task_join_will_block
+    from burmese import _state
 
-    _set_task_join_will_block(True)
+    _state._set_task_join_will_block(True)
     yield
-    _set_task_join_will_block(False)
+    _state._set_task_join_will_block(False)
 
 
 @functools.cache
@@ -77,15 +77,28 @@ def run(name, args, retries=0, **kw):
 
 
 def test_load_app(django_app):
+    from burmese import _state
+    from burmese._app import load_app
+
+    _state._set_task_join_will_block(False)
+    assert load_app("proj.celery:app") is django_app
+    assert "sampleapp.tasks.add" in django_app.tasks
+    assert _state.task_join_will_block()
+
+
+def test_load_celery_app(celery_peer_app):
     from celery._state import _set_task_join_will_block, task_join_will_block
     from celery.app.task import Task
 
     from burmese._app import load_app
 
     _set_task_join_will_block(False)
-    assert load_app("proj.celery:app") is django_app
-    assert "sampleapp.tasks.add" in django_app.tasks
-    assert task_join_will_block() and Task._stackprotected
+    try:
+        assert load_app("celery_peer") is celery_peer_app
+        assert "sampleapp.tasks.add" in celery_peer_app.tasks
+        assert task_join_will_block() and Task._stackprotected
+    finally:
+        _set_task_join_will_block(False)
 
 
 def test_success(django_app):
@@ -198,8 +211,8 @@ def test_hook_errors_are_logged_not_fatal(django_app, redis_client, caplog):
 
 
 def test_memory_error_in_hook_propagates(django_app):
+    from burmese import _state
     from burmese._child.runner import execute
-    from celery._state import _task_stack
 
     def on_success(*args):
         raise MemoryError
@@ -211,7 +224,7 @@ def test_memory_error_in_hook_propagates(django_app):
             execute(app(), job("sampleapp.tasks.add", [1, 2]))
     finally:
         del task.on_success
-    assert task.request.id is None and _task_stack.top is None
+    assert task.request.id is None and _state.get_current_task() is None
 
 
 def test_retry_hooks(django_app, redis_client):
@@ -271,7 +284,10 @@ def test_special_types_roundtrip():
     assert _native.loads(_native.dumps(v)) == v
 
 
+@needs_celery
 def test_dumps_is_kombu_compatible():
+    from kombu.utils import json as kombu_json
+
     v = dict(SPECIAL, day=date(2026, 1, 2), t=time(3, 4, 5), n=[1, 2.5, None, True, "x"])
     assert kombu_json.loads(_native.dumps(v)) == v
     assert _native.loads(kombu_json.dumps(v).encode()) == v
@@ -320,8 +336,11 @@ def test_dumps_rejects_unsupported(bad):
     assert issubclass(_native.EncodeError, TypeError)
 
 
+@needs_celery
 @pytest.mark.parametrize("version", ["celery-5.3", "celery-5.7"])
 def test_loads_matches_types_fixture(version):
+    from kombu.utils import json as kombu_json
+
     msg = json.loads((FIXTURES / version / "messages/types.json").read_text())
     body = base64.b64decode(msg["body"])
     args, kwargs, embed = _native.loads(body)
@@ -369,3 +388,89 @@ def test_reject_outcome(django_app, redis_client):
     assert o["exception"]["exc_type"] == "Reject"
     o = run("sampleapp.tasks.late_rejects_once", [])
     assert o["state"] == "REJECTED" and o["requeue"] is True
+
+
+# -- Burmese apps (no Celery in the path) -------------------------------------
+
+
+@functools.cache
+def native_app():
+    from burmese import Celery
+    from burmese.exceptions import Ignore, Reject
+
+    from conftest import REDIS_URL
+
+    app = Celery("native", broker=REDIS_URL, backend=REDIS_URL, set_as_current=False)
+
+    @app.task(name="native.add")
+    def add(x, y):
+        return x + y
+
+    @app.task(name="native.boom")
+    def boom(msg):
+        raise ValueError(msg)
+
+    @app.task(name="native.retry_once", bind=True)
+    def retry_once(self):
+        if self.request.retries == 0:
+            raise self.retry(countdown=5)
+        return "retried"
+
+    @app.task(name="native.rejects")
+    def rejects():
+        raise Reject("no", requeue=True)
+
+    @app.task(name="native.ignores")
+    def ignores():
+        raise Ignore()
+
+    @app.task(name="native.opts", acks_late=True, rate_limit="6/m", time_limit=9, soft_time_limit=4,
+              track_started=True)
+    def opts():
+        pass
+
+    return app
+
+
+def run_native(name, args, **kw):
+    from burmese._child.runner import execute
+
+    return execute(native_app(), job(name, args, **kw))
+
+
+def test_burmese_app_success_failure_retry(redis_client):
+    o = run_native("native.add", [2, 3])
+    assert o["state"] == "SUCCESS" and o["result"] == 5
+    o = run_native("native.boom", ["kaboom"])
+    assert o["state"] == "FAILURE"
+    assert o["exception"] == {"exc_type": "ValueError", "exc_message": ["kaboom"], "exc_module": "builtins"}
+    assert "ValueError: kaboom" in o["traceback"]
+    tid = str(uuid.uuid4())
+    o = run_native("native.retry_once", [], task_id=tid)
+    assert o["state"] == "RETRY"
+    headers = json.loads(redis_client.lindex("celery", 0))["headers"]
+    assert headers["id"] == tid and headers["retries"] == 1 and headers["parent_id"] == tid
+
+
+def test_burmese_app_reject_ignore():
+    o = run_native("native.rejects", [])
+    assert o["state"] == "REJECTED" and o["requeue"] is True
+    assert run_native("native.ignores", [])["state"] == "IGNORED"
+
+
+def test_burmese_app_unknown_task():
+    o = run_native("native.nope", [])
+    assert o["state"] == "FAILURE"
+    assert o["exception"]["exc_type"] == "NotRegistered"
+    assert o["exception"]["exc_module"] == "celery.exceptions"
+
+
+def test_task_options_burmese_app():
+    from burmese._app import task_options
+
+    opts = task_options(native_app())["native.opts"]
+    assert opts == {
+        "acks_late": True, "reject_on_worker_lost": False, "acks_on_failure": True,
+        "acks_on_timeout": True, "ignore_result": False, "store_errors_even_if_ignored": False,
+        "track_started": True, "time_limit": 9.0, "soft_time_limit": 4.0, "rate_limit": 0.1,
+    }

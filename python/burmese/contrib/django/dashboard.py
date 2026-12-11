@@ -20,12 +20,17 @@ TIMES = ("eta", "received_at", "started_at", "finished_at")
 
 
 def celery_app() -> Any:
-    """``settings.BURMESE_CELERY_APP`` ("proj.celery:app"), else Celery's current app."""
+    """``settings.BURMESE_CELERY_APP`` ("proj.celery:app"), else the current
+    Burmese app, else Celery's current app."""
     spec = getattr(settings, "BURMESE_CELERY_APP", None)
     if spec:
-        from kombu.utils.imports import symbol_by_name
+        from burmese._app import find_app
 
-        return symbol_by_name(spec)
+        return find_app(spec)
+    from burmese import _state
+
+    if _state._current_app is not None:
+        return _state._current_app
     from celery import current_app
 
     return current_app._get_current_object()
@@ -55,7 +60,9 @@ def get_dashboard() -> Any:
                 error = _check_redis(kind, url)
                 if error:
                     raise ValueError(error)
-            _dashboard = _native.Dashboard(redis_config(app.conf, app.amqp.queues))
+            from burmese._compat import for_app
+
+            _dashboard = _native.Dashboard(redis_config(app.conf, for_app(app).queues(app)))
         return _dashboard
 
 

@@ -2,6 +2,7 @@
 
 use pyo3::prelude::*;
 
+pub mod client;
 pub mod convert;
 pub mod dashboard;
 pub mod worker;
@@ -19,6 +20,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert::dumps, m)?)?;
     m.add_function(wrap_pyfunction!(worker::run_worker, m)?)?;
     m.add_class::<dashboard::Dashboard>()?;
+    m.add_class::<client::Client>()?;
     m.add("EncodeError", m.py().get_type::<convert::EncodeError>())?;
     Ok(())
 }

@@ -13,7 +13,8 @@ import pytest
 from burmese import cli
 
 sys.path.insert(0, os.path.dirname(__file__))
-from workers import APP_DIR, start_burmese_worker, stop_worker, wait_for  # noqa: E402
+from conftest import needs_celery  # noqa: E402
+from workers import APP_DIR, CELERY_APP, start_burmese_worker, stop_worker, wait_for  # noqa: E402
 
 
 def _tasks():
@@ -274,16 +275,17 @@ def test_temporary_log_removed():
 
 
 def _config(argv=(), **conf):
-    from celery import Celery
+    from burmese import Celery
+    from burmese._compat import for_app
 
     app = Celery("t", set_as_current=False)
     app.conf.update(broker_url="redis://localhost:6379/0", **conf)
     args = cli.build_parser().parse_args(["-A", "t", "worker", *argv])
-    return cli.worker_config(args, app.conf, app.amqp.queues)
+    return cli.worker_config(args, app.conf, for_app(app).queues(app))
 
 
 def test_queues_default_to_task_queues():
-    from kombu import Queue
+    from burmese import Queue
 
     cfg = _config(task_queues=[Queue("celery"), Queue("low"), Queue("celery")])
     assert cfg["queues"] == ["celery", "low"]
@@ -346,6 +348,27 @@ def test_supervisor_module_imports_no_app_code():
     assert r.stdout.strip() == "[]"
 
 
+def test_supervisor_imports_only_native():
+    # The supervisor stays small: importing burmese._native loads no other
+    # burmese module (the package's API is loaded on first use).
+    code = (
+        "import sys, burmese._supervise; "
+        "print(sorted(m for m in sys.modules if m.split('.')[0] == 'burmese'))"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(["burmese", "burmese._native", "burmese._supervise"])
+
+
+def test_package_api_loads_on_first_use():
+    import burmese
+
+    assert burmese.Celery.__module__ == "burmese.app"
+    assert {"Celery", "Queue", "Task", "current_app", "shared_task", "__version__"} <= set(dir(burmese))
+    with pytest.raises(AttributeError):
+        burmese.nope  # noqa: B018
+
+
 def test_launcher_execs_into_slim_supervisor(burmese):
     proc = burmese()
     sup = psutil.Process(proc.pid)  # same PID: exec, not a child
@@ -404,9 +427,12 @@ def test_task_logger_info_hidden_at_warning_level(burmese):
     assert "quiet-please" not in _log(proc)
 
 
-def test_billiard_after_fork_hooks_run_in_workers(burmese):
-    burmese()
-    assert _tasks().after_fork_ran.delay().get(timeout=15) is True
+@needs_celery
+def test_billiard_after_fork_hooks_run_in_workers(burmese, celery_peer_app):
+    from celery_peer import tasks  # a Celery app's billiard hooks, under `burmese -A celery_peer`
+
+    burmese(app=CELERY_APP)
+    assert tasks.after_fork_ran.delay().get(timeout=15) is True
 
 
 def test_consumes_task_queues_without_q(burmese):
@@ -415,6 +441,7 @@ def test_consumes_task_queues_without_q(burmese):
     assert res.get(timeout=15) == 9
 
 
+@needs_celery
 def test_task_options_now_supported_signals_still_named():
     from celery import Celery, signals
 
@@ -439,12 +466,12 @@ def test_task_options_now_supported_signals_still_named():
     assert any("task_failure" in f for f in found), found
 
 
-@pytest.mark.skipif(
-    not hasattr(__import__("celery").Task, "retry_on_worker_lost"),
-    reason="retry_on_worker_lost is Celery 5.5+",
-)
+@needs_celery
 def test_retry_on_worker_lost_warned():
-    from celery import Celery
+    from celery import Celery, Task
+
+    if not hasattr(Task, "retry_on_worker_lost"):
+        pytest.skip("retry_on_worker_lost is Celery 5.5+")
 
     app = Celery("t", set_as_current=False)
 
@@ -455,6 +482,7 @@ def test_retry_on_worker_lost_warned():
     assert "retry_on_worker_lost (tasks: a.lost)" in cli._unsupported_settings(app)
 
 
+@needs_celery
 def test_unsupported_worker_settings_warned():
     from celery import Celery
 
@@ -484,3 +512,39 @@ def test_redis_timeouts_mapped_from_celery_config():
     cfg = _config()
     assert cfg["socket_timeout"] is None and cfg["socket_connect_timeout"] is None
     assert cfg["result_socket_timeout"] == 120.0  # Celery's default
+
+
+def _burmese_project(tmp_path, monkeypatch):
+    pkg = tmp_path / "bproj"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("from .celery import app\n")
+    (pkg / "celery.py").write_text(
+        "from burmese import Celery, Queue\n"
+        "app = Celery('bproj', broker='redis://localhost:6379/0', set_as_current=False)\n"
+        "app.conf.task_queues = [Queue('a'), 'b', Queue('a')]\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for mod in ("bproj", "bproj.celery"):
+        sys.modules.pop(mod, None)
+
+
+def test_find_app_burmese_forms(tmp_path, monkeypatch):
+    import burmese
+    from burmese._app import find_app
+
+    _burmese_project(tmp_path, monkeypatch)
+    apps = {spec: find_app(spec) for spec in ("bproj", "bproj.celery", "bproj.celery:app")}
+    assert all(isinstance(a, burmese.Celery) for a in apps.values())
+    assert len({id(a) for a in apps.values()}) == 1
+
+
+def test_worker_config_burmese_app_queues(tmp_path, monkeypatch):
+    from burmese._app import find_app
+    from burmese._compat import for_app
+
+    _burmese_project(tmp_path, monkeypatch)
+    app = find_app("bproj")
+    args = cli.build_parser().parse_args(["-A", "bproj", "worker"])
+    cfg = cli.worker_config(args, app.conf, for_app(app).queues(app))
+    assert cfg["queues"] == ["a", "b"]
+    assert for_app(app).signals_hooked(app) == []

@@ -2,7 +2,7 @@ COMPOSE ?= docker compose
 
 .DEFAULT_GOAL := help
 
-.PHONY: help up down status stop cleanup dev test test-rust test-python lint fixtures test-matrix test-linux test-linux-image test-linux-memory
+.PHONY: help up down status stop cleanup dev test test-rust test-python test-no-celery lint fixtures test-matrix test-linux test-linux-image test-linux-memory
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -10,7 +10,7 @@ help: ## Show this help
 dev: ## Create the venv and build/install burmese in develop mode
 	@test -d .venv || uv venv
 	uv pip install maturin
-	uv pip install -e '.[test]'
+	uv pip install -e '.[test,interop]'
 	.venv/bin/maturin develop
 
 test: test-rust test-python ## Run Rust and Python tests
@@ -24,6 +24,15 @@ test-rust: ## Run Rust workspace tests
 
 test-python: ## Run Python tests
 	$(PYTEST) tests
+
+NO_CELERY_VENV := .no-celery-venv
+
+test-no-celery: ## Run the Python tests in a venv without Celery, kombu or billiard (Celery legs skip)
+	@test -d $(NO_CELERY_VENV) || uv venv --python 3.12 $(NO_CELERY_VENV)
+	uv pip install --python $(NO_CELERY_VENV)/bin/python maturin -e '.[test]'
+	VIRTUAL_ENV=$(CURDIR)/$(NO_CELERY_VENV) $(NO_CELERY_VENV)/bin/maturin develop
+	$(NO_CELERY_VENV)/bin/python -c 'import importlib.util as u; bad = [m for m in ("celery", "kombu", "billiard") if u.find_spec(m)]; assert not bad, bad'
+	$(NO_CELERY_VENV)/bin/python -m pytest tests
 
 lint: ## Check formatting and run clippy
 	cargo fmt --all --check
@@ -59,13 +68,14 @@ MATRIX_VENV_53 := .matrix-venv-5.3
 
 test-matrix: ## Run `make test` on Celery 5.3.6 (throwaway venv) and latest 5.7 (.venv); needs `make up`
 	@test -d $(MATRIX_VENV_53) || uv venv --python 3.12 $(MATRIX_VENV_53)
-	uv pip install --python $(MATRIX_VENV_53)/bin/python maturin -e '.[test]' $(CELERY_53)
+	uv pip install --python $(MATRIX_VENV_53)/bin/python maturin -e '.[test,interop]' $(CELERY_53)
 	VIRTUAL_ENV=$(CURDIR)/$(MATRIX_VENV_53) $(MATRIX_VENV_53)/bin/maturin develop
 	$(MATRIX_VENV_53)/bin/python -c 'import celery, redis; assert celery.__version__ == "5.3.6", celery.__version__; print("celery", celery.__version__, "redis-py", redis.__version__)'
 	$(MAKE) test BURMESE_PY=$(CURDIR)/$(MATRIX_VENV_53)/bin/python PYTEST='$(MATRIX_VENV_53)/bin/python -m pytest'
 	uv pip install --upgrade $(CELERY_57)
 	.venv/bin/python -c 'import celery, redis; assert celery.__version__.startswith("5.7."), celery.__version__; print("celery", celery.__version__, "redis-py", redis.__version__)'
 	$(MAKE) test
+	$(MAKE) test-no-celery
 
 # The container joins the Redis container's network namespace (no host port
 # forwarding in the path) and uses DB 14, so it never collides with host runs on DB 15.

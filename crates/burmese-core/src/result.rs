@@ -33,6 +33,9 @@ impl ExceptionInfo {
 pub struct ResultMeta {
     pub task_id: String,
     pub status: TaskState,
+    /// A state outside Celery's built-in ones (`update_state(state="PROGRESS")`),
+    /// written back as is. `status` is then `Started`: in progress, not ready.
+    pub custom_status: Option<String>,
     pub result: Value,
     pub traceback: Option<String>,
     pub children: Vec<Value>,
@@ -46,6 +49,7 @@ impl ResultMeta {
         Self {
             task_id,
             status,
+            custom_status: None,
             result,
             traceback: None,
             children: Vec::new(),
@@ -109,7 +113,11 @@ impl ResultMeta {
     /// (`YYYY-MM-DDTHH:MM:SS.ffffff+00:00`).
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
-        m.insert("status".into(), json!(self.status.as_str()));
+        let status = self
+            .custom_status
+            .as_deref()
+            .unwrap_or(self.status.as_str());
+        m.insert("status".into(), json!(status));
         m.insert("result".into(), self.result.clone());
         m.insert("traceback".into(), json!(self.traceback));
         m.insert("children".into(), Value::Array(self.children.clone()));
@@ -141,8 +149,10 @@ impl ResultMeta {
             .get("status")
             .and_then(Value::as_str)
             .ok_or(ProtocolError::MissingField("status"))?;
-        let status = TaskState::parse(status_s)
-            .ok_or_else(|| ProtocolError::InvalidBody(format!("unknown status {status_s:?}")))?;
+        let (status, custom_status) = match TaskState::parse(status_s) {
+            Some(s) => (s, None),
+            None => (TaskState::Started, Some(status_s.to_owned())),
+        };
         let children = match obj.get("children") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) => a.clone(),
@@ -152,6 +162,7 @@ impl ResultMeta {
         Ok(Self {
             task_id,
             status,
+            custom_status,
             result: obj.get("result").cloned().unwrap_or(Value::Null),
             traceback: opt_s("traceback"),
             children,
@@ -169,6 +180,20 @@ mod tests {
 
     // Linux clocks have nanosecond resolution but date_done is stored with
     // microseconds (as Python does): a meta must equal its own round-trip.
+    // A custom state (`update_state(state="PROGRESS")`) isn't ready, and is
+    // written back under its own name.
+    #[test]
+    fn custom_state_roundtrips_and_is_not_ready() {
+        let v = json!({
+            "status": "PROGRESS", "result": {"done": 3}, "traceback": null,
+            "children": [], "date_done": null, "task_id": "t1",
+        });
+        let meta = ResultMeta::from_json(&v).unwrap();
+        assert!(!meta.status.is_ready());
+        assert_eq!(meta.to_json()["status"], "PROGRESS");
+        assert_eq!(meta.to_json()["result"], json!({"done": 3}));
+    }
+
     #[test]
     fn nanosecond_now_roundtrips() {
         let now = Utc.timestamp_opt(1_767_323_045, 123_456_789).unwrap();

@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 serde_json = { workspace = true }
+serde = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }

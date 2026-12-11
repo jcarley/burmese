@@ -5,6 +5,7 @@ import signal
 import uuid
 
 import pytest
+from conftest import needs_celery
 from workers import start_burmese_worker, start_celery_worker, stop_worker, wait_for
 
 URL = "/admin/burmese/task/"
@@ -74,6 +75,7 @@ def test_task_moves_through_the_filters_with_a_burmese_worker(admin_client, tmp_
     assert "&#x27;kaboom&#x27;" in detail  # args, escaped
 
 
+@needs_celery
 def test_task_run_by_a_celery_worker_shows_in_reduced_form(admin_client, tmp_path):
     from sampleapp.tasks import add
 
@@ -222,6 +224,7 @@ def test_retry_and_delete_a_failed_task(admin_client, make_user, redis_client, t
     assert resp["Location"] == f"{URL}?filter=failed"  # off-site next is ignored
 
 
+@needs_celery
 def test_a_celery_worker_runs_a_dashboard_retry(admin_client, tmp_path):
     r = fail_one(admin_client, tmp_path)
     admin_client.post(f"{URL}{r.id}/retry/")

@@ -28,6 +28,7 @@ from typing import Any
 
 from burmese import _native
 from burmese._child import runner
+from burmese._compat import for_app
 from burmese._child.limits import soft_limit
 
 # Exceptions after which this process shouldn't be trusted with more work.
@@ -158,7 +159,8 @@ def _run_job(app: Any, job: dict, send: Callable[[dict], None]) -> None:
     """Thread wrapper: every ``run`` gets exactly one ``done``."""
     drain = False
     try:
-        with soft_limit(job.get("soft_time_limit"), job.get("task", "?"), job.get("id", "?")):
+        exc = for_app(app).SoftTimeLimitExceeded
+        with soft_limit(job.get("soft_time_limit"), job.get("task", "?"), job.get("id", "?"), exc):
             outcome = runner.execute(app, job)
     except BaseException as exc:  # noqa: BLE001 - a worker thread must never die silently
         outcome = _escaped(job, exc)

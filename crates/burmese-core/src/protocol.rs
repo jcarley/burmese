@@ -4,7 +4,7 @@
 
 use base64::Engine;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The exact payload as received; re-pushed verbatim on restore.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +123,99 @@ pub(crate) fn parse_time(
 
 fn opt_f64(v: Option<&Value>) -> Option<f64> {
     v.and_then(Value::as_f64)
+}
+
+/// A task to publish, as a Celery 5.7 producer fills it (`app.amqp.as_task_v2`).
+/// Python computes the reprs, ids and times; Rust builds the envelope.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct OutgoingTask {
+    pub id: String,
+    pub task: String,
+    pub args: Value,
+    pub kwargs: Value,
+    /// The routing key: the queue's list name.
+    pub queue: String,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// ISO 8601, with the offset Celery writes.
+    #[serde(default)]
+    pub eta: Option<String>,
+    #[serde(default)]
+    pub expires: Option<String>,
+    /// `properties.expiration`, which kombu sets from `expires`.
+    #[serde(default)]
+    pub expires_in_ms: Option<u64>,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default)]
+    pub timelimit: (Option<f64>, Option<f64>),
+    pub root_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub argsrepr: String,
+    pub kwargsrepr: String,
+    pub origin: String,
+    pub reply_to: String,
+    #[serde(default)]
+    pub ignore_result: bool,
+    #[serde(default)]
+    pub shadow: Option<String>,
+    /// `properties.origin`: set by Celery's `Task.retry` (it passes `origin`).
+    #[serde(default)]
+    pub properties_origin: Option<String>,
+}
+
+/// The kombu JSON envelope a Celery 5.7 producer LPUSHes for `t`.
+pub fn build_message(t: &OutgoingTask) -> Value {
+    let body = json!([
+        t.args,
+        t.kwargs,
+        {"callbacks": null, "errbacks": null, "chain": null, "chord": null}
+    ]);
+    let body = base64::engine::general_purpose::STANDARD.encode(body.to_string());
+    let headers = json!({
+        "lang": "py",
+        "task": t.task,
+        "id": t.id,
+        "shadow": t.shadow,
+        "eta": t.eta,
+        "expires": t.expires,
+        "group": null,
+        "group_index": null,
+        "retries": t.retries,
+        "timelimit": [t.timelimit.0, t.timelimit.1],
+        "root_id": t.root_id,
+        "parent_id": t.parent_id,
+        "argsrepr": t.argsrepr,
+        "kwargsrepr": t.kwargsrepr,
+        "origin": t.origin,
+        "ignore_result": t.ignore_result,
+        "replaced_task_nesting": 0,
+        "stamped_headers": null,
+        "stamps": {},
+    });
+    let mut props = json!({
+        "correlation_id": t.id,
+        "reply_to": t.reply_to,
+        "delivery_mode": 2,
+        "delivery_info": {"exchange": "", "routing_key": t.queue},
+        "priority": t.priority.unwrap_or(0),
+        "body_encoding": "base64",
+        "delivery_tag": uuid::Uuid::new_v4().to_string(),
+    });
+    if let Some(ms) = t.expires_in_ms {
+        props["expiration"] = json!(ms.to_string());
+    }
+    if let Some(o) = &t.properties_origin {
+        props["origin"] = json!(o);
+    }
+    json!({
+        "body": body,
+        "content-encoding": "utf-8",
+        "content-type": "application/json",
+        "headers": headers,
+        "properties": props,
+    })
 }
 
 pub fn parse_envelope(bytes: &[u8]) -> Result<(Envelope, TaskMessage), ProtocolError> {

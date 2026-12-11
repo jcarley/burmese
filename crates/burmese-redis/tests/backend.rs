@@ -163,7 +163,7 @@ async fn stored_json_matches_fixture_shape() {
 const ASYNC_RESULT: &str = r#"
 import sys, django
 django.setup()
-from proj.celery import app
+from celery_peer.celery import app
 from celery.result import AsyncResult
 r = AsyncResult(sys.argv[1], app=app)
 try:
@@ -681,4 +681,185 @@ async fn worker_registry_lists_live_workers() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     // The expired heartbeat is gone, as is the deregistered worker.
     assert_eq!(s.workers().await.unwrap(), vec![w("a@h")]);
+}
+
+#[tokio::test]
+async fn wait_returns_ready_meta_published_later() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let writer = RedisResultBackend::connect(cfg()).await.unwrap();
+    let store = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer
+            .store(&ResultMeta::success("w".into(), json!(1), Utc::now()))
+            .await
+            .unwrap();
+    });
+    let got = backend
+        .wait("w", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().result, json!(1));
+    store.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_finds_result_stored_before_subscribe() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    backend
+        .store(&ResultMeta::success("s".into(), json!(2), Utc::now()))
+        .await
+        .unwrap();
+    let got = backend
+        .wait("s", Some(Duration::from_millis(500)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().result, json!(2));
+}
+
+#[tokio::test]
+async fn wait_skips_retry_state() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let writer = RedisResultBackend::connect(cfg()).await.unwrap();
+    writer
+        .store(&ResultMeta::retry(
+            "r".into(),
+            exc("RuntimeError", "x"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let store = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer
+            .store(&ResultMeta::success("r".into(), json!(3), Utc::now()))
+            .await
+            .unwrap();
+    });
+    let got = backend
+        .wait("r", Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(got.unwrap().status, TaskState::Success);
+    store.await.unwrap();
+}
+
+#[tokio::test]
+async fn wait_times_out_with_none() {
+    let (_g, _c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    let got = backend
+        .wait("t", Some(Duration::from_millis(300)))
+        .await
+        .unwrap();
+    assert!(got.is_none());
+}
+
+/// Server-wide count of SUBSCRIBE calls (nothing else subscribes during these tests).
+async fn subscribe_calls(c: &mut redis::aio::MultiplexedConnection) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(c)
+        .await
+        .unwrap();
+    info.lines()
+        .find_map(|l| l.strip_prefix("cmdstat_subscribe:calls="))
+        .and_then(|rest| rest.split(',').next())
+        .map_or(0, |n| n.parse().unwrap())
+}
+
+/// A result already stored is read with one GET: no subscription, no new connection.
+#[tokio::test]
+async fn wait_on_a_ready_result_does_not_subscribe() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    backend
+        .store(&ResultMeta::success("ready".into(), json!(1), Utc::now()))
+        .await
+        .unwrap();
+    let before = subscribe_calls(&mut c).await;
+    let got = backend.wait("ready", Some(Duration::from_secs(1))).await;
+    assert_eq!(got.unwrap().unwrap().result, json!(1));
+    assert_eq!(subscribe_calls(&mut c).await, before);
+}
+
+/// Kills the connections in this test DB whose last command was `cmd`.
+async fn kill_by_last_cmd(c: &mut redis::aio::MultiplexedConnection, cmd: &str) -> usize {
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(c)
+        .await
+        .unwrap();
+    let db = redis_url().rsplit('/').next().unwrap().to_owned();
+    let mut killed = 0;
+    for line in list.lines() {
+        let field = |k: &str| {
+            line.split(' ')
+                .find_map(|f| f.strip_prefix(&format!("{k}=")))
+                .unwrap_or("")
+                .to_owned()
+        };
+        if field("db") == db && field("cmd") == cmd {
+            let _: () = redis::cmd("CLIENT")
+                .arg("KILL")
+                .arg("ID")
+                .arg(field("id"))
+                .query_async(c)
+                .await
+                .unwrap();
+            killed += 1;
+        }
+    }
+    killed
+}
+
+/// A dropped subscription (Redis restart, idle timeout) is reopened: the wait
+/// still returns the result stored afterwards.
+#[tokio::test]
+async fn wait_survives_dropped_connections() {
+    let (_g, mut c) = setup().await;
+    let backend = std::sync::Arc::new(RedisResultBackend::connect(cfg()).await.unwrap());
+    let waiter = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.wait("d", Some(Duration::from_secs(10))).await })
+    };
+    let mut subscribed = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let list: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        if list.contains("cmd=subscribe") {
+            subscribed = true;
+            break;
+        }
+    }
+    assert!(subscribed, "the wait never subscribed");
+    assert_eq!(kill_by_last_cmd(&mut c, "subscribe").await, 1);
+    assert_eq!(kill_by_last_cmd(&mut c, "get").await, 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let meta = ResultMeta::success("d".into(), json!(7), Utc::now())
+        .to_json()
+        .to_string();
+    let _: () = redis::pipe()
+        .cmd("SET")
+        .arg(key("d"))
+        .arg(&meta)
+        .ignore()
+        .cmd("PUBLISH")
+        .arg(key("d"))
+        .arg(&meta)
+        .ignore()
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(15), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.unwrap().unwrap().result, json!(7));
 }

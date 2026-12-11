@@ -10,6 +10,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from conftest import needs_celery
 from workers import start_burmese_worker, start_celery_worker, stop_worker, wait_for
 
 
@@ -73,6 +74,7 @@ def test_dashboard_records_lifecycle(django_app, burmese_worker, redis_client):
     assert rec[b"retries"] == b"2"
 
 
+@needs_celery
 def test_mixed_fleet_exactly_once(django_app, redis_client, tmp_path):
     t = _tasks()
     celery_log = tmp_path / "celery-worker.log"
@@ -175,8 +177,8 @@ def _tree_pss(pid):
     return total, own
 
 
-def _celery_running(django_app):
-    active = django_app.control.inspect(timeout=1).active() or {}
+def _celery_running(celery_app):
+    active = celery_app.control.inspect(timeout=1).active() or {}
     return sum(len(tasks) for tasks in active.values())
 
 
@@ -197,10 +199,10 @@ def _pss_with_16_in_flight(proc, running):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="PSS needs Linux")
-def test_memory_vs_celery(django_app, redis_client, tmp_path):
+def test_memory_vs_celery(celery_peer_app, redis_client, tmp_path):
     celery = _start_celery(16, tmp_path / "celery-worker.log", timeout=120)
     try:
-        celery_pss, _ = _pss_with_16_in_flight(celery, lambda: _celery_running(django_app))
+        celery_pss, _ = _pss_with_16_in_flight(celery, lambda: _celery_running(celery_peer_app))
     finally:
         stop_worker(celery)
 
@@ -227,7 +229,7 @@ def test_memory_vs_celery(django_app, redis_client, tmp_path):
     assert burmese_pss < 0.5 * celery_pss
 
 
-@pytest.mark.parametrize("second", ["burmese", "celery"])
+@pytest.mark.parametrize("second", ["burmese", pytest.param("celery", marks=needs_celery)])
 def test_restore_after_burmese_crash(django_app, redis_client, tmp_path, second):
     t = _tasks()
     first = start_burmese_worker(concurrency=2, log_path=tmp_path / "first.log")
@@ -309,3 +311,38 @@ def test_sigquit_cold_requeues_acks_late(django_app, redis_client, tmp_path):
         assert r.get(timeout=20) == "done"
     finally:
         stop_worker(second)
+
+
+# -- Burmese and Celery clients and workers mixed on one Redis -----------------
+
+
+@needs_celery
+def test_burmese_client_celery_worker(django_app, tmp_path):
+    from sampleapp import tasks  # Burmese tasks; only a real Celery worker runs
+
+    log = tmp_path / "celery-worker.log"
+    proc = _start_celery(2, log)
+    try:
+        r = tasks.add.delay(2, 3)
+        assert r.get(timeout=10) == 5
+        assert f"Task sampleapp.tasks.add[{r.id}] received" in log.read_text(errors="replace")
+    finally:
+        stop_worker(proc)
+
+
+@needs_celery
+def test_celery_client_burmese_app_worker(celery_peer_app, burmese_worker):
+    from celery_peer import tasks  # Celery tasks; only `burmese -A proj worker` runs
+
+    assert tasks.add.delay(2, 3).get(timeout=10) == 5
+
+
+@needs_celery
+def test_burmese_retry_runs_on_celery_worker(django_app, tmp_path):
+    from sampleapp import tasks
+
+    proc = _start_celery(2, tmp_path / "celery-worker.log")
+    try:
+        assert tasks.retry_then_succeed.delay().get(timeout=30) == "ok after 2"
+    finally:
+        stop_worker(proc)

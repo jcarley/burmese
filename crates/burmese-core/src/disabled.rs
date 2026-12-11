@@ -17,6 +17,14 @@ impl ResultBackend for DisabledBackend {
     async fn get(&self, _task_id: &str) -> Result<Option<ResultMeta>, BackendError> {
         Ok(None)
     }
+
+    async fn wait(
+        &self,
+        _task_id: &str,
+        _timeout: Option<std::time::Duration>,
+    ) -> Result<Option<ResultMeta>, BackendError> {
+        Err(BackendError::Message("no result backend configured".into()))
+    }
 }
 
 #[cfg(test)]
