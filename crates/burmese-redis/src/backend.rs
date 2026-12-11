@@ -73,8 +73,15 @@ impl ResultBackend for RedisResultBackend {
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<ResultMeta>, BackendError> {
-        let mut conn = self.conn.clone();
-        let raw: Option<String> = conn.get(meta_key(task_id)).await.map_err(redis_err)?;
+        // A GET can repeat safely: retry a dropped connection, which the
+        // manager reconnects (its first call after a drop fails).
+        let mut retries = 2;
+        let raw: Option<String> = loop {
+            match self.conn.clone().get(meta_key(task_id)).await {
+                Err(e) if retries > 0 && !e.is_timeout() && e.is_io_error() => retries -= 1,
+                got => break got.map_err(redis_err)?,
+            }
+        };
         let Some(raw) = raw else { return Ok(None) };
         let v: Value =
             serde_json::from_str(&raw).map_err(|e| BackendError::Message(e.to_string()))?;
@@ -88,40 +95,43 @@ impl ResultBackend for RedisResultBackend {
         task_id: &str,
         timeout: Option<Duration>,
     ) -> Result<Option<ResultMeta>, BackendError> {
+        let ready = |m: &Option<ResultMeta>| m.as_ref().is_some_and(|m| m.status.is_ready());
+        // Already stored: one GET, no subscription.
+        let meta = self.get(task_id).await?;
+        if ready(&meta) {
+            return Ok(meta);
+        }
         let deadline = timeout.map(|t| Instant::now() + t);
-        // Subscribe first, then GET: a result stored in between is found by the
-        // GET, one stored after it is PUBLISHed to us (Celery's ResultConsumer).
-        let mut pubsub = bounded(
-            self.cfg.socket_connect_timeout,
-            self.client.get_async_pubsub(),
-        )
-        .await?;
-        bounded(self.cfg.socket_timeout, pubsub.subscribe(meta_key(task_id))).await?;
-        let mut messages = pubsub.on_message();
-        // A PUBLISH lost to a reconnect is caught by the next GET.
         let recheck = self.cfg.socket_timeout.unwrap_or(DEFAULT_SOCKET_TIMEOUT);
+        // Each pass subscribes, then GETs: a result stored in between is found
+        // by the GET, one stored after it is PUBLISHed to us (Celery's
+        // ResultConsumer). A subscription that drops is reopened.
         loop {
-            if let Some(meta) = self.get(task_id).await?
-                && meta.status.is_ready()
-            {
-                return Ok(Some(meta));
-            }
-            let slice = match deadline {
-                Some(d) => {
-                    let left = d.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Ok(None);
-                    }
-                    left.min(recheck)
+            let mut pubsub = bounded(
+                self.cfg.socket_connect_timeout,
+                self.client.get_async_pubsub(),
+            )
+            .await?;
+            bounded(self.cfg.socket_timeout, pubsub.subscribe(meta_key(task_id))).await?;
+            let mut messages = pubsub.on_message();
+            loop {
+                let meta = self.get(task_id).await?;
+                if ready(&meta) {
+                    return Ok(meta);
                 }
-                None => recheck,
-            };
-            match tokio::time::timeout(slice, messages.next()).await {
-                Ok(Some(_)) | Err(_) => {} // a new state, or time to recheck: GET again
-                Ok(None) => {
-                    return Err(BackendError::Message(
-                        "redis: result subscription closed".into(),
-                    ));
+                let slice = match deadline {
+                    Some(d) => {
+                        let left = d.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Ok(None);
+                        }
+                        left.min(recheck)
+                    }
+                    None => recheck,
+                };
+                match tokio::time::timeout(slice, messages.next()).await {
+                    Ok(Some(_)) | Err(_) => {} // a new state, or time to recheck: GET again
+                    Ok(None) => break,         // the subscription dropped: reopen it
                 }
             }
         }

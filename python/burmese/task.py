@@ -192,7 +192,12 @@ class Task:
             from burmese import _native
 
             # As Celery: arguments go through the serializer even when eager.
-            args, kwargs = _native.loads(_native.dumps([list(args or ()), dict(kwargs or {})]))
+            try:
+                args, kwargs = _native.loads(_native.dumps([list(args or ()), dict(kwargs or {})]))
+            except _native.EncodeError as exc:
+                from burmese.exceptions import EncodeError
+
+                raise EncodeError(exc) from exc
             with _denied_join_result():
                 return self.apply(args, kwargs, task_id=task_id or str(uuid.uuid4()), **options)
         return app.send_task(self.name, args, kwargs, task_id=task_id, task_type=self, **options)
@@ -245,7 +250,33 @@ class Task:
         finally:
             self.pop_request()
             _state.pop_task()
+        eager_call = getattr(retval, "eager_call", None) if state == states.RETRY else None
+        if eager_call is not None:
+            retry_args, retry_kwargs, retry_options = eager_call
+            return self.apply(
+                retry_args, retry_kwargs, task_id=task_id, throw=throw,
+                **{**options, **retry_options, "retries": request["retries"] + 1},
+            )
         return EagerResult(task_id, retval, state, traceback=tb, app=app)
+
+    def update_state(self, task_id=None, state=None, meta=None, **kwargs: Any) -> None:
+        """Store a state for ``task_id`` (default: this request's), as Celery's
+        ``backend.store_result``: e.g. ``state="PROGRESS", meta={"done": 3}``."""
+        from burmese._wire import exception_to_wire
+        from burmese.result import E_NO_BACKEND
+
+        app = self._get_app()
+        if not app.conf.result_backend:
+            raise NotImplementedError(E_NO_BACKEND)
+        ready = state in states.READY_STATES
+        app.client.store({
+            "task_id": task_id or self.request.id,
+            "status": state,
+            "result": exception_to_wire(meta) if isinstance(meta, BaseException) else meta,
+            "traceback": None,
+            "children": [],
+            "date_done": app.now().isoformat() if ready else None,
+        })
 
     def retry(self, args=None, kwargs=None, exc=None, throw=True, eta=None, countdown=None,
               max_retries=None, **options: Any) -> Any:
@@ -274,6 +305,8 @@ class Task:
             )
         ret = Retry(exc=exc, when=eta or countdown, is_eager=request.is_eager)
         if request.is_eager:
+            # What apply() re-runs with (Celery's Retry.sig, without canvas).
+            ret.eager_call = (args, kwargs, options)
             if throw:
                 raise ret
             return ret

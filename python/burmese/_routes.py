@@ -58,6 +58,7 @@ def route(conf: Any, name: str, args: Any, kwargs: Any, options: dict[str, Any],
     for router in _routers(conf.task_routes):
         found = router(name, args, kwargs or {}, options, task=task)
         if found is not None:
-            return {**_destination(found), **options}
+            options = {**_destination(found), **options}
+            break
     options.setdefault("queue", conf.task_default_queue)
     return options

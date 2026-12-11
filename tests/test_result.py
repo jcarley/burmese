@@ -93,3 +93,31 @@ def test_no_backend(redis_client):
     app = Celery("nb", broker=REDIS_URL, set_as_current=False)
     with pytest.raises(NotImplementedError, match="No result backend is configured"):
         app.AsyncResult("x").get(timeout=1)
+
+
+def test_custom_state_from_a_celery_worker(app, redis_client):
+    # A Celery task's update_state(state="PROGRESS", meta=...) stored mid-run.
+    from burmese.exceptions import TimeoutError
+
+    _store(redis_client, "p1", "PROGRESS", {"done": 3})
+    r = app.AsyncResult("p1")
+    assert (r.state, r.info, r.ready()) == ("PROGRESS", {"done": 3}, False)
+    with pytest.raises(TimeoutError):
+        r.get(timeout=0.3)
+
+
+def test_update_state_stores_custom_state(app, redis_client):
+    @app.task(bind=True, name="t.progress")
+    def progress(self):
+        self.update_state(state="PROGRESS", meta={"done": 1})
+        self.update_state(task_id="other", state="PROGRESS", meta={"done": 2})
+
+    progress.push_request(id="p2", called_directly=False)
+    try:
+        progress.run()
+    finally:
+        progress.pop_request()
+    for tid, done in (("p2", 1), ("other", 2)):
+        stored = json.loads(redis_client.get(f"celery-task-meta-{tid}"))
+        assert (stored["status"], stored["result"]) == ("PROGRESS", {"done": done})
+    assert app.AsyncResult("p2").state == "PROGRESS"

@@ -12,7 +12,8 @@ import uuid
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
-from burmese import _state
+from burmese import _native, _state
+from burmese.exceptions import EncodeError
 from burmese._config import Settings
 from burmese._routes import route
 from burmese.task import Task
@@ -214,9 +215,6 @@ class Celery:
     def now(self) -> datetime:
         return datetime.now(timezone.utc).astimezone(self.timezone)
 
-    def _aware(self, value: datetime) -> datetime:
-        return value if value.tzinfo else value.replace(tzinfo=self.timezone)
-
     # -- publishing ----------------------------------------------------
     def send_task(
         self,
@@ -248,46 +246,50 @@ class Celery:
         now = self.now()
         if countdown:
             eta = now + timedelta(seconds=countdown)
+        # Naive datetimes go out as they are (Celery 5.7); workers read them as UTC.
         if isinstance(eta, datetime):
-            eta = self._aware(eta).isoformat()
+            eta = eta.isoformat()
         expires_in_ms = None
         if expires is not None:
             if isinstance(expires, (int, float)):
                 expires = now + timedelta(seconds=expires)
-            elif isinstance(expires, str):
-                expires = datetime.fromisoformat(expires)
-            expires = self._aware(expires)
-            expires_in_ms = int(max((expires - now).total_seconds(), 0) * 1000)
-            expires = expires.isoformat()
+            when = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
+            when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+            expires_in_ms = int(max((when - now).total_seconds(), 0) * 1000)
+            if isinstance(expires, datetime):
+                expires = expires.isoformat()
         if not root_id or not parent_id:
             parent = _state.get_current_worker_task()
             if parent:
                 root_id = root_id or parent.request.root_id or parent.request.id
                 parent_id = parent_id or parent.request.id
-        self.client.send(
-            {
-                "id": task_id,
-                "task": name,
-                "args": args,
-                "kwargs": kwargs,
-                "queue": routed["queue"],
-                "priority": routed.get("priority"),
-                "eta": eta,
-                "expires": expires,
-                "expires_in_ms": expires_in_ms,
-                "retries": retries,
-                "timelimit": [time_limit, soft_time_limit],
-                "root_id": root_id or task_id,
-                "parent_id": parent_id,
-                "argsrepr": _saferepr(tuple(args)),
-                "kwargsrepr": _saferepr(kwargs),
-                "origin": options.get("origin") or f"gen{os.getpid()}@{socket.gethostname()}",
-                "reply_to": options.get("reply_to") or _thread_reply_to(),
-                "ignore_result": bool(ignore_result),
-                "shadow": shadow,
-                "properties_origin": options.get("properties_origin"),
-            }
-        )
+        try:
+            self.client.send(
+                {
+                    "id": task_id,
+                    "task": name,
+                    "args": args,
+                    "kwargs": kwargs,
+                    "queue": routed["queue"],
+                    "priority": routed.get("priority"),
+                    "eta": eta,
+                    "expires": expires,
+                    "expires_in_ms": expires_in_ms,
+                    "retries": retries,
+                    "timelimit": [time_limit, soft_time_limit],
+                    "root_id": root_id or task_id,
+                    "parent_id": parent_id,
+                    "argsrepr": _saferepr(tuple(args)),
+                    "kwargsrepr": _saferepr(kwargs),
+                    "origin": options.get("origin") or f"gen{os.getpid()}@{socket.gethostname()}",
+                    "reply_to": options.get("reply_to") or _thread_reply_to(),
+                    "ignore_result": bool(ignore_result),
+                    "shadow": shadow,
+                    "properties_origin": options.get("properties_origin"),
+                }
+            )
+        except _native.EncodeError as exc:  # kombu's EncodeError, as Celery raises
+            raise EncodeError(exc) from exc
         return self.AsyncResult(task_id)
 
     @property

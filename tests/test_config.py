@@ -102,3 +102,35 @@ def test_namespace_reads_only_its_settings():
     conf = Settings()
     conf.config_from_object(Source(), namespace="CELERY")
     assert conf.broker_url == "redis://x"
+
+
+def test_source_is_read_live_like_celery():
+    # Django's override_settings changes the settings object after the app read it.
+    from types import SimpleNamespace
+
+    from burmese._config import Settings
+
+    source = SimpleNamespace(CELERY_TASK_ALWAYS_EAGER=False)
+    conf = Settings()
+    conf.config_from_object(source, namespace="CELERY")
+    assert conf.task_always_eager is False
+    source.CELERY_TASK_ALWAYS_EAGER = True
+    assert conf.task_always_eager is True
+    del source.CELERY_TASK_ALWAYS_EAGER
+    assert conf.task_always_eager is False  # back to Celery's default
+    conf.task_always_eager = True  # an explicit change still wins
+    source.CELERY_TASK_ALWAYS_EAGER = False
+    assert conf.task_always_eager is True
+
+
+def test_broker_and_backend_from_environment(monkeypatch):
+    # Celery's Settings.broker_url / result_backend: the environment wins.
+    from burmese._config import Settings
+
+    conf = Settings({"broker_url": "redis://conf/0"})
+    monkeypatch.setenv("CELERY_BROKER_URL", "redis://env/1")
+    monkeypatch.setenv("CELERY_RESULT_BACKEND", "redis://env/2")
+    assert conf.broker_url == "redis://env/1"
+    assert conf.result_backend == "redis://env/2"
+    monkeypatch.delenv("CELERY_BROKER_URL")
+    assert conf.broker_url == "redis://conf/0"

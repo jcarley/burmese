@@ -4,6 +4,7 @@
 use crate::convert::{py_to_value, value_to_py};
 use crate::worker::redis_settings;
 use burmese_core::protocol::{OutgoingTask, build_message};
+use burmese_core::result::ResultMeta;
 use burmese_core::traits::{Publisher, ResultBackend};
 use burmese_redis::{RedisPublisher, RedisResultBackend};
 use burmese_worker::WorkerConfig;
@@ -101,6 +102,17 @@ impl Client {
             .detach(|| self.rt().block_on(backend.get(task_id)))
             .map_err(runtime_err)?;
         value_to_py(py, &meta.map(|m| m.to_json()).unwrap_or_default())
+    }
+
+    /// Stores `meta` (Celery's result JSON, any state) and publishes it, as
+    /// Celery's `backend.store_result` (a stored SUCCESS is never overwritten).
+    fn store(&self, py: Python<'_>, meta: &Bound<'_, PyAny>) -> PyResult<()> {
+        let backend = self.backend()?;
+        let meta = ResultMeta::from_json(&py_to_value(meta)?)
+            .map_err(|e| PyValueError::new_err(format!("invalid result meta: {e}")))?;
+        py.detach(|| self.rt().block_on(backend.store(&meta)))
+            .map(drop)
+            .map_err(runtime_err)
     }
 
     /// Waits until `task_id` is ready; `None` after `timeout` seconds

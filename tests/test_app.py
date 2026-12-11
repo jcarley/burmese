@@ -3,7 +3,7 @@
 import base64
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -94,11 +94,19 @@ def test_apply_async_options(app, redis_client):
     assert _message(redis_client, "other")["properties"]["delivery_info"]["routing_key"] == "other"
 
 
-def test_naive_eta_uses_app_timezone(app, redis_client):
+def test_naive_eta_and_expires_sent_unchanged(app, redis_client):
+    # Celery 5.7 writes a naive datetime as is; workers (its and ours) read it as UTC.
     app.conf.timezone = "America/Chicago"
     app.conf.enable_utc = False
-    app.tasks["test_app.add"].apply_async((1, 1), eta=datetime(2030, 1, 15, 12, 0))
-    assert _message(redis_client)["headers"]["eta"] == "2030-01-15T12:00:00-06:00"
+    app.tasks["test_app.add"].apply_async(
+        (1, 1), eta=datetime(2030, 1, 15, 12, 0), expires=datetime(2030, 1, 15, 13, 0)
+    )
+    msg = _message(redis_client)
+    assert msg["headers"]["eta"] == "2030-01-15T12:00:00"
+    assert msg["headers"]["expires"] == "2030-01-15T13:00:00"
+    # Time left until expiry counts the naive value as UTC, as Celery's subtract_datetimes.
+    left = (datetime(2030, 1, 15, 13, 0, tzinfo=UTC) - datetime.now(UTC)).total_seconds() * 1000
+    assert abs(int(msg["properties"]["expiration"]) - left) < 60_000
 
 
 def test_task_routes_forms(app, redis_client):
@@ -169,3 +177,21 @@ def test_task_options_from_conf_and_annotations(redis_client):
     assert app.tasks["x.y"].acks_late is True
     assert app.tasks["x.y"].rate_limit == "10/s"
     assert app.tasks["x.z"].acks_late is False
+
+
+def test_route_with_only_priority_uses_default_queue(app, redis_client):
+    app.conf.task_routes = {"test_app.*": {"priority": 9}}
+    app.tasks["test_app.add"].delay(1, 1)
+    msg = _message(redis_client, "celery\x06\x169")
+    assert msg["properties"]["delivery_info"]["routing_key"] == "celery"
+    assert msg["properties"]["priority"] == 9
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_unencodable_args_raise_encode_error(app, eager):
+    # kombu's EncodeError, as Celery raises from .delay(); nothing is published.
+    from burmese.exceptions import EncodeError
+
+    app.conf.task_always_eager = eager
+    with pytest.raises(EncodeError):
+        app.tasks["test_app.add"].delay(object(), 1)

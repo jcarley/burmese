@@ -10,6 +10,7 @@ Only Celery 5's lowercase names are understood.
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Iterator, MutableMapping
 from datetime import timedelta
 from typing import Any
@@ -96,40 +97,55 @@ def queue_names(queues: Any) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
+_MISSING = object()
+_ENV = {"broker_url": "CELERY_BROKER_URL", "result_backend": "CELERY_RESULT_BACKEND"}
+
+
 class Settings(MutableMapping):
     """``app.conf``: a mapping with attribute access over Celery's defaults."""
 
     def __init__(self, preconf: dict[str, Any] | None = None):
-        object.__setattr__(self, "_sources", [])  # pending (obj, namespace)
-        object.__setattr__(self, "_loaded", {})
+        object.__setattr__(self, "_sources", [])  # (obj or import path, prefix), oldest first
         object.__setattr__(self, "_preconf", dict(preconf or {}))
         object.__setattr__(self, "_changes", {})
 
     def config_from_object(self, obj: Any, namespace: str | None = None, force: bool = False) -> None:
-        self._sources.append((obj, namespace))
+        self._sources.append((obj, f"{namespace}_" if namespace else ""))
         if force:
             self._resolve()
 
-    def _resolve(self) -> None:
-        while self._sources:
-            obj, namespace = self._sources.pop(0)
+    def _resolve(self) -> list[tuple[Any, str]]:
+        """The sources, imported. They stay live: a setting changed on the object
+        later (Django's ``override_settings``) is seen, as in Celery."""
+        for i, (obj, prefix) in enumerate(self._sources):
             if isinstance(obj, str):
-                obj = _smart_import(obj)
-            prefix = f"{namespace}_" if namespace else ""
-            for key, value in _items(obj, prefix):
-                if prefix:
-                    key = key[len(prefix):].lower()
-                self._loaded[key] = value
+                self._sources[i] = (_smart_import(obj), prefix)
+        return self._sources
+
+    def _from_sources(self, key: str) -> Any:
+        for obj, prefix in reversed(self._resolve()):  # a later source wins
+            name = f"{prefix}{key.upper()}" if prefix else key
+            value = obj.get(name, _MISSING) if isinstance(obj, dict) else getattr(obj, name, _MISSING)
+            if value is not _MISSING:
+                return value
+        return _MISSING
 
     def _merged(self) -> dict[str, Any]:
-        self._resolve()
-        return {**self._loaded, **self._preconf, **self._changes}
+        loaded: dict[str, Any] = {}
+        for obj, prefix in self._resolve():
+            for key, value in _items(obj, prefix):
+                loaded[key[len(prefix):].lower() if prefix else key] = value
+        return {**loaded, **self._preconf, **self._changes}
 
     # Mapping: the keys set anywhere; defaults are read through, never listed.
     def __getitem__(self, key: str) -> Any:
-        merged = self._merged()
-        if key in merged:
-            return merged[key]
+        if key in self._changes:
+            return self._changes[key]
+        if key in self._preconf:
+            return self._preconf[key]
+        value = self._from_sources(key)
+        if value is not _MISSING:
+            return value
         if key in DEFAULTS:
             return DEFAULTS[key]
         raise KeyError(key)
@@ -147,9 +163,15 @@ class Settings(MutableMapping):
         return len(self._merged())
 
     def __contains__(self, key: object) -> bool:
-        return key in self._merged()
+        return key in self._changes or key in self._preconf or (
+            isinstance(key, str) and self._from_sources(key) is not _MISSING
+        )
 
     def __getattr__(self, key: str) -> Any:
+        # Celery's Settings.broker_url / result_backend: the environment wins.
+        env = _ENV.get(key)
+        if env and os.environ.get(env):
+            return os.environ[env]
         try:
             return self[key]
         except KeyError:

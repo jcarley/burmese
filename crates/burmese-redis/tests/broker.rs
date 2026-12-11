@@ -526,3 +526,52 @@ async fn requeue_of_unknown_tag_is_noop() {
     broker.requeue(&DeliveryTag("nope".into())).await.unwrap();
     assert_eq!(c.llen::<_, usize>("celery").await.unwrap(), 0);
 }
+
+/// Kills the connections in this test DB whose last command was `cmd`.
+async fn kill_clients_by_last_cmd(c: &mut redis::aio::MultiplexedConnection, cmd: &str) -> usize {
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(c)
+        .await
+        .unwrap();
+    let db = redis_url().rsplit('/').next().unwrap().to_owned();
+    let mut killed = 0;
+    for line in list.lines() {
+        let field = |k: &str| {
+            line.split(' ')
+                .find_map(|f| f.strip_prefix(&format!("{k}=")))
+                .unwrap_or("")
+                .to_owned()
+        };
+        if field("db") == db && field("cmd") == cmd {
+            let _: () = redis::cmd("CLIENT")
+                .arg("KILL")
+                .arg("ID")
+                .arg(field("id"))
+                .query_async(c)
+                .await
+                .unwrap();
+            killed += 1;
+        }
+    }
+    killed
+}
+
+/// Celery retries a publish on a connection error (`task_publish_retry`): the
+/// first publish after Redis closed an idle connection must not fail.
+#[tokio::test]
+async fn publish_survives_a_dropped_connection() {
+    use burmese_core::traits::Publisher;
+    use burmese_redis::RedisPublisher;
+    let (_g, _broker, mut c) = setup().await;
+    let cfg = RedisConfig {
+        url: redis_url(),
+        ..RedisConfig::default()
+    };
+    let publisher = RedisPublisher::connect(cfg).await.unwrap();
+    let msg: serde_json::Value = serde_json::from_str(&fixture("messages/add.json")).unwrap();
+    publisher.publish("q", &msg).await.unwrap();
+    assert_eq!(kill_clients_by_last_cmd(&mut c, "lpush").await, 1);
+    publisher.publish("q", &msg).await.unwrap();
+    assert_eq!(c.llen::<_, usize>("q").await.unwrap(), 2);
+}

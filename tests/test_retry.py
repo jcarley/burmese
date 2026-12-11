@@ -137,3 +137,21 @@ def test_autoretry_backoff_and_jitter(app, redis_client, retries):
     assert ei.value.when == want
     eta = datetime.fromisoformat(json.loads(redis_client.lindex("celery", 0))["headers"]["eta"])
     assert abs((eta - before).total_seconds() - want) < 2
+
+
+def test_eager_retry_runs_again(app):
+    # Celery's apply(): a Retry raised eagerly re-applies the task (retries + 1).
+    app.conf.task_always_eager = True
+    runs = []
+
+    @app.task(bind=True, name="t.eager_retry", max_retries=3)
+    def flaky(self, x):
+        runs.append((self.request.id, self.request.retries, x))
+        if self.request.retries < 2:
+            raise self.retry(args=(x + 1,), countdown=1)
+        return x
+
+    r = flaky.delay(1)
+    assert (r.state, r.get()) == ("SUCCESS", 3)
+    assert [(n, x) for _, n, x in runs] == [(0, 1), (1, 2), (2, 3)]
+    assert len({tid for tid, _, _ in runs}) == 1 and runs[0][0] == r.id

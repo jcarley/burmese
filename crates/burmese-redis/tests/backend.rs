@@ -756,3 +756,110 @@ async fn wait_times_out_with_none() {
         .unwrap();
     assert!(got.is_none());
 }
+
+/// Server-wide count of SUBSCRIBE calls (nothing else subscribes during these tests).
+async fn subscribe_calls(c: &mut redis::aio::MultiplexedConnection) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(c)
+        .await
+        .unwrap();
+    info.lines()
+        .find_map(|l| l.strip_prefix("cmdstat_subscribe:calls="))
+        .and_then(|rest| rest.split(',').next())
+        .map_or(0, |n| n.parse().unwrap())
+}
+
+/// A result already stored is read with one GET: no subscription, no new connection.
+#[tokio::test]
+async fn wait_on_a_ready_result_does_not_subscribe() {
+    let (_g, mut c) = setup().await;
+    let backend = RedisResultBackend::connect(cfg()).await.unwrap();
+    backend
+        .store(&ResultMeta::success("ready".into(), json!(1), Utc::now()))
+        .await
+        .unwrap();
+    let before = subscribe_calls(&mut c).await;
+    let got = backend.wait("ready", Some(Duration::from_secs(1))).await;
+    assert_eq!(got.unwrap().unwrap().result, json!(1));
+    assert_eq!(subscribe_calls(&mut c).await, before);
+}
+
+/// Kills the connections in this test DB whose last command was `cmd`.
+async fn kill_by_last_cmd(c: &mut redis::aio::MultiplexedConnection, cmd: &str) -> usize {
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(c)
+        .await
+        .unwrap();
+    let db = redis_url().rsplit('/').next().unwrap().to_owned();
+    let mut killed = 0;
+    for line in list.lines() {
+        let field = |k: &str| {
+            line.split(' ')
+                .find_map(|f| f.strip_prefix(&format!("{k}=")))
+                .unwrap_or("")
+                .to_owned()
+        };
+        if field("db") == db && field("cmd") == cmd {
+            let _: () = redis::cmd("CLIENT")
+                .arg("KILL")
+                .arg("ID")
+                .arg(field("id"))
+                .query_async(c)
+                .await
+                .unwrap();
+            killed += 1;
+        }
+    }
+    killed
+}
+
+/// A dropped subscription (Redis restart, idle timeout) is reopened: the wait
+/// still returns the result stored afterwards.
+#[tokio::test]
+async fn wait_survives_dropped_connections() {
+    let (_g, mut c) = setup().await;
+    let backend = std::sync::Arc::new(RedisResultBackend::connect(cfg()).await.unwrap());
+    let waiter = {
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.wait("d", Some(Duration::from_secs(10))).await })
+    };
+    let mut subscribed = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let list: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        if list.contains("cmd=subscribe") {
+            subscribed = true;
+            break;
+        }
+    }
+    assert!(subscribed, "the wait never subscribed");
+    assert_eq!(kill_by_last_cmd(&mut c, "subscribe").await, 1);
+    assert_eq!(kill_by_last_cmd(&mut c, "get").await, 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let meta = ResultMeta::success("d".into(), json!(7), Utc::now())
+        .to_json()
+        .to_string();
+    let _: () = redis::pipe()
+        .cmd("SET")
+        .arg(key("d"))
+        .arg(&meta)
+        .ignore()
+        .cmd("PUBLISH")
+        .arg(key("d"))
+        .arg(&meta)
+        .ignore()
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(15), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.unwrap().unwrap().result, json!(7));
+}
