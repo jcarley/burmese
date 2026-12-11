@@ -64,8 +64,12 @@ def test_unencodable_fails_cleanly(tasks, celery_worker):
 
 
 def test_orm_task(tasks, celery_worker):
+    from django.contrib.auth.models import User
+
     t = tasks
-    assert t.count_users.delay().get(timeout=10) == 0
+    # The worker reads the same database as this process (a local
+    # db.sqlite3 may hold a dev's own users): compare, don't assume empty.
+    assert t.count_users.delay().get(timeout=10) == User.objects.count()
 
 
 def test_hooks_fire(tasks, celery_worker, redis_client):
