@@ -228,3 +228,8 @@ def rejects():
     from celery.exceptions import Reject
 
     raise Reject("no", requeue=False)
+
+
+@shared_task(time_limit=2)
+def hard_limited():
+    time.sleep(30)

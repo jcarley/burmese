@@ -253,3 +253,31 @@ def test_restore_after_burmese_crash(django_app, redis_client, tmp_path, second)
         assert r.get(timeout=60) == 42
     finally:
         stop_worker(proc)
+
+
+@pytest.fixture
+def one_process_two_threads(django_app, tmp_path):
+    proc = start_burmese_worker(
+        concurrency=None,
+        extra_args=["--processes", "1", "--threads", "2"],
+        log_path=tmp_path / "burmese-worker.log",
+    )
+    try:
+        yield proc
+    finally:
+        stop_worker(proc)
+
+
+def test_hard_limit_sibling_worker_lost(django_app, one_process_two_threads):
+    """A hard limit kills the whole process: the other task in it is lost too
+    (Celery prefork has one task per process, so this is Burmese-only)."""
+    t = _tasks()
+    sibling = t.sleep_for.delay(30)
+    time.sleep(1)
+    limited = t.hard_limited.delay()
+    with pytest.raises(Exception) as ei:
+        limited.get(timeout=20)
+    assert type(ei.value).__name__ == "TimeLimitExceeded"
+    with pytest.raises(Exception) as ei:
+        sibling.get(timeout=10)
+    assert type(ei.value).__name__ == "WorkerLostError"

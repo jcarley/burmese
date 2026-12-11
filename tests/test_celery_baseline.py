@@ -164,3 +164,11 @@ def test_reject_no_requeue_fails(django_app, celery_worker):
     with pytest.raises(Exception) as ei:
         t.rejects.delay().get(timeout=10)
     assert type(ei.value).__name__ == "Reject"
+
+
+def test_hard_time_limit(django_app, celery_worker):
+    t = _tasks()
+    with pytest.raises(Exception) as ei:
+        t.hard_limited.delay().get(timeout=20)
+    assert type(ei.value).__name__ == "TimeLimitExceeded"
+    assert t.add.delay(1, 1).get(timeout=10) == 2

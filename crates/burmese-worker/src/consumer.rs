@@ -358,7 +358,7 @@ impl Inner {
         if !opts.acks_late {
             self.ack(&d.tag).await;
         }
-        let job = build_job(&d, &self.hostname);
+        let job = build_job(&d, &self.hostname, &opts);
         let this = self.clone();
         jobs.spawn(async move {
             let (msg, envelope, tag) = (d.message, d.envelope.raw, d.tag);
@@ -611,7 +611,10 @@ fn record_traceback(tb: &str) -> String {
 
 /// The job for `d`: `request` is Celery's request context, built like Celery's
 /// `Request`: the message headers plus delivery details and the embed fields.
-pub fn build_job(d: &Delivery, hostname: &str) -> Job {
+///
+/// Time limits are the message's `timelimit` header (`[hard, soft]`), each
+/// falling back to the task's option, as Celery's `Request` resolves them.
+pub fn build_job(d: &Delivery, hostname: &str, opts: &TaskOptions) -> Job {
     let msg = &d.message;
     let mut req: Map<String, Value> = msg.headers.clone();
     let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::String);
@@ -647,7 +650,14 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job {
         args: msg.args.clone(),
         kwargs: msg.kwargs.clone(),
         request: Value::Object(req),
+        time_limit: positive(msg.timelimit.0).or(opts.time_limit),
+        soft_time_limit: positive(msg.timelimit.1).or(opts.soft_time_limit),
     }
+}
+
+/// Celery's `limit or task.limit`: an unset or zero header value falls back.
+fn positive(v: Option<f64>) -> Option<f64> {
+    v.filter(|v| *v > 0.0)
 }
 
 #[cfg(test)]
@@ -1115,7 +1125,33 @@ mod tests {
             args: vec![],
             kwargs: Map::new(),
             request: Value::Null,
+            time_limit: None,
+            soft_time_limit: None,
         }
+    }
+
+    #[tokio::test]
+    async fn build_job_time_limits_header_then_task() {
+        let raw = message("tl", "t.add", json!([]), Msg::default());
+        let mut v: Value = serde_json::from_slice(&raw).unwrap();
+        v["headers"]["timelimit"] = json!([30, null]);
+        let b = MemoryBroker::new();
+        b.push("celery", v.to_string().as_bytes());
+        let d = b
+            .receive(&["celery".into()], Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = TaskOptions {
+            time_limit: Some(10.0),
+            soft_time_limit: Some(5.0),
+            ..TaskOptions::default()
+        };
+        let job = build_job(&d, "burmese@test", &opts);
+        assert_eq!(job.time_limit, Some(30.0), "the header wins");
+        assert_eq!(job.soft_time_limit, Some(5.0), "null header: the task's");
+        let job = build_job(&d, "burmese@test", &TaskOptions::default());
+        assert_eq!(job.soft_time_limit, None);
     }
 
     #[test]
@@ -1686,7 +1722,7 @@ mod tests {
             envelope,
             message,
         };
-        let job = build_job(&d, "burmese@test");
+        let job = build_job(&d, "burmese@test", &TaskOptions::default());
         assert_eq!((job.id.as_str(), job.task.as_str()), ("x", "t.add"));
         assert_eq!(job.args, vec![json!(2), json!(3)]);
         let req = job.request.as_object().unwrap();

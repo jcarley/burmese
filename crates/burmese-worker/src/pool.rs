@@ -59,6 +59,10 @@ pub struct Job {
     pub kwargs: Map<String, Value>,
     /// The Celery request context (`self.request`).
     pub request: Value,
+    /// Hard time limit (seconds): the supervisor kills the worker process.
+    pub time_limit: Option<f64>,
+    /// Soft time limit (seconds): the child raises `SoftTimeLimitExceeded`.
+    pub soft_time_limit: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,18 @@ impl Outcome {
                 exc_message: vec![Value::String(format!(
                     "Worker exited prematurely: {status}."
                 ))],
+                exc_module: "billiard.exceptions".into(),
+            },
+        )
+    }
+
+    /// Celery's outcome for a job killed at its hard time limit.
+    pub fn time_limit_exceeded(id: String, hard: f64) -> Self {
+        Self::failure(
+            id,
+            ExceptionInfo {
+                exc_type: "TimeLimitExceeded".into(),
+                exc_message: vec![Value::from(hard)],
                 exc_module: "billiard.exceptions".into(),
             },
         )
@@ -256,6 +272,8 @@ struct Conn {
     /// Reserved + in-flight jobs.
     used: usize,
     in_flight: HashMap<String, VecDeque<oneshot::Sender<Outcome>>>,
+    /// Jobs whose hard time limit killed this process, with the limit.
+    timed_out: HashMap<String, f64>,
     completed: u64,
     rss_kib: Option<u64>,
 }
@@ -575,6 +593,9 @@ impl Slot for PoolSlot {
                     // A closed writer means the socket is closing: the EOF
                     // handler fails this job with WorkerLostError.
                     let _ = conn.tx.send(frame.take().expect("sent once"));
+                    if let (Some(hard), Some(conn_id)) = (job.time_limit, self.conn) {
+                        inner.arm_hard_limit(conn_id, &job, hard);
+                    }
                     self.conn = None; // the reservation now belongs to the in-flight job
                     break rx;
                 }
@@ -624,6 +645,32 @@ impl Inner {
             .max_by_key(|(_, c)| (threads - c.used, Reverse(c.worker_id)))?;
         conn.used += 1;
         Some(*id)
+    }
+
+    /// Kills the process on `conn_id` if `job` is still running on it after
+    /// `hard` seconds; its EOF handler then fails it with `TimeLimitExceeded`.
+    fn arm_hard_limit(self: &Arc<Self>, conn_id: u64, job: &Job, hard: f64) {
+        let this = self.clone();
+        let (id, task) = (job.id.clone(), job.task.clone());
+        let limit = Duration::try_from_secs_f64(hard).unwrap_or(Duration::ZERO);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = this.cancel.cancelled() => return,
+                _ = tokio::time::sleep(limit) => {}
+            }
+            let mut st = this.lock();
+            let Some(conn) = st.conns.get_mut(&conn_id) else {
+                return; // the process is gone already
+            };
+            if !conn.in_flight.contains_key(&id) {
+                return; // done in time
+            }
+            conn.timed_out.insert(id.clone(), hard);
+            let pid = conn.pid;
+            drop(st);
+            tracing::error!("Hard time limit ({hard}s) exceeded for {task}[{id}]");
+            send_kill(pid);
+        });
     }
 
     /// After cancellation no EOF handler runs: resolve every job still in flight.
@@ -872,6 +919,7 @@ impl Inner {
             draining: false,
             used: 0,
             in_flight: HashMap::new(),
+            timed_out: HashMap::new(),
             completed: 0,
             rss_kib: None,
         };
@@ -955,7 +1003,7 @@ impl Inner {
 
     /// A worker's socket closed: it exited. Fails its in-flight jobs and replaces it.
     async fn on_worker_eof(self: &Arc<Self>, conn_id: u64) {
-        let (wid, pid, jobs, completed) = {
+        let (wid, pid, jobs, completed, timed_out) = {
             let mut st = self.lock();
             let Some(conn) = st.conns.remove(&conn_id) else {
                 return;
@@ -969,7 +1017,13 @@ impl Inner {
             {
                 st.phases[wid] = Phase::Exiting { pid: conn.pid };
             }
-            (wid, conn.pid, conn.in_flight, conn.completed)
+            (
+                wid,
+                conn.pid,
+                conn.in_flight,
+                conn.completed,
+                conn.timed_out,
+            )
         };
         self.notify(); // slots reserved on it move elsewhere
         let status = tokio::time::timeout(
@@ -989,7 +1043,11 @@ impl Inner {
         }
         for (id, senders) in lost {
             for tx in senders {
-                let _ = tx.send(Outcome::worker_lost(id.clone(), status));
+                let outcome = match timed_out.get(&id) {
+                    Some(&hard) => Outcome::time_limit_exceeded(id.clone(), hard),
+                    None => Outcome::worker_lost(id.clone(), status),
+                };
+                let _ = tx.send(outcome);
             }
         }
         let mut st = self.lock();

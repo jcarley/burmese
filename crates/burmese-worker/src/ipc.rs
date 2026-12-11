@@ -250,6 +250,8 @@ mod tests {
             args: vec![json!("a\nb")],
             kwargs: Map::new(),
             request: json!({"id": "x"}),
+            time_limit: None,
+            soft_time_limit: Some(1.5),
         };
         let frame = Outbound::Run { job: &job }.encode();
         assert_eq!(frame.iter().filter(|&&b| b == b'\n').count(), 1);
