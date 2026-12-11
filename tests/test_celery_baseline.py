@@ -177,3 +177,11 @@ def test_hard_time_limit(django_app, celery_worker):
 def test_soft_time_limit_interrupts_sleep(django_app, celery_worker):
     t = _tasks()
     assert t.soft_limited.delay().get(timeout=10) == "soft"
+
+
+def test_rate_limit_spaces_runs(django_app, celery_worker):
+    t = _tasks()
+    results = [t.rate_limited.delay() for _ in range(3)]
+    times = sorted(r.get(timeout=20) for r in results)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert all(g >= 0.8 for g in gaps), gaps

@@ -10,7 +10,9 @@
 //!    `on_unknown_task`);
 //! 3. expired: ack, store `REVOKED`;
 //! 4. ETA in the future: hold it in memory, unacked, until due (then re-check
-//!    `expires`);
+//!    `expires`). A task over its `rate_limit` is held the same way until its
+//!    token bucket has a token; at most `concurrency` such messages are held,
+//!    and while that many are, nothing more is received;
 //! 5. otherwise ack (early, as Celery does, unless the task is `acks_late`),
 //!    record `Started` and run it on the held slot in a spawned task that
 //!    stores the result, records the outcome and, for `acks_late`, acks or
@@ -24,6 +26,7 @@ use crate::config::WorkerConfig;
 use crate::error::WorkerError;
 use crate::options::TaskOptions;
 use crate::pool::{Executor, Job, Outcome, OutcomeState, Slot};
+use crate::rate::TokenBucket;
 use burmese_core::protocol::TaskMessage;
 use burmese_core::result::{ExceptionInfo, ResultMeta};
 use burmese_core::traits::{
@@ -32,7 +35,7 @@ use burmese_core::traits::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::{JoinError, JoinSet};
@@ -59,6 +62,8 @@ struct Inner {
     hostname: String,
     restore_interval: Duration,
     shutdown_timeout: Option<Duration>,
+    /// Bound on rate-limited messages held at once.
+    concurrency: usize,
     /// Jobs still running when `shutdown_timeout` expired; see
     /// [`Consumer::drain_detached`]. Each job holds an `Arc<Inner>`, so dropping
     /// the `Consumer` never aborts them.
@@ -69,10 +74,12 @@ pub struct Consumer {
     inner: Arc<Inner>,
 }
 
-/// An ETA message held in memory (still unacked) until it is due.
+/// An ETA or rate-limited message held in memory (still unacked) until it is due.
 struct Held {
     expires: Option<Instant>,
     delivery: Delivery,
+    /// Held for its task's rate limit (counted against `concurrency`).
+    rate_limited: bool,
 }
 
 /// What to do with a delivery after the receive-time checks.
@@ -104,6 +111,7 @@ impl Consumer {
                 queues: cfg.queues.clone(),
                 hostname: cfg.hostname.clone(),
                 restore_interval: cfg.restore_interval,
+                concurrency: cfg.sizing.concurrency.max(1),
                 shutdown_timeout: cfg.shutdown_timeout,
                 detached: Mutex::new(JoinSet::new()),
             }),
@@ -179,6 +187,9 @@ impl Inner {
         let mut seq = 0u64;
         let mut jobs: JoinSet<()> = JoinSet::new();
         let mut idle_slot: Option<Box<dyn Slot>> = None;
+        let mut buckets: HashMap<String, TokenBucket> = HashMap::new();
+        // How many entries of `held` are rate-limited.
+        let mut limited = 0usize;
 
         loop {
             while let Some(r) = jobs.try_join_next() {
@@ -198,12 +209,37 @@ impl Inner {
 
             let now = Instant::now();
             if let Some(entry) = held.first_entry().filter(|e| e.key().0 <= now) {
-                let Held { expires, delivery } = entry.remove();
-                if expires.is_some_and(|e| e <= now) {
-                    self.revoke(&delivery).await;
+                let h = entry.remove();
+                if h.rate_limited {
+                    limited -= 1;
+                }
+                if h.expires.is_some_and(|e| e <= now) {
+                    self.revoke(&h.delivery).await;
+                    idle_slot = Some(slot);
+                } else if let Some(wait) = self.rate_wait(&mut buckets, &h.delivery, now) {
+                    seq += 1;
+                    limited += 1;
+                    let h = Held {
+                        rate_limited: true,
+                        ..h
+                    };
+                    held.insert((now + wait, seq), h);
                     idle_slot = Some(slot);
                 } else {
-                    self.dispatch(slot, delivery, None, &mut jobs).await;
+                    self.dispatch(slot, h.delivery, None, &mut jobs).await;
+                }
+                continue;
+            }
+            if limited >= self.concurrency {
+                // Hold no more: wait for the first held message instead of receiving.
+                let ((due, _), _) = held
+                    .first_key_value()
+                    .expect("rate-limited entries are held");
+                let due = *due;
+                idle_slot = Some(slot);
+                tokio::select! {
+                    _ = shutdown.cancelled() => {}
+                    _ = tokio::time::sleep_until(due) => {}
                 }
                 continue;
             }
@@ -224,7 +260,22 @@ impl Inner {
                 Ok(Some(d)) => match self.accept(d).await {
                     Accepted::Done => idle_slot = Some(slot),
                     Accepted::Run(d, received) => {
-                        self.dispatch(slot, d, Some(received), &mut jobs).await
+                        let now = Instant::now();
+                        match self.rate_wait(&mut buckets, &d, now) {
+                            None => self.dispatch(slot, d, Some(received), &mut jobs).await,
+                            Some(wait) => {
+                                self.record(*received).await;
+                                seq += 1;
+                                limited += 1;
+                                let h = Held {
+                                    expires: None,
+                                    delivery: d,
+                                    rate_limited: true,
+                                };
+                                held.insert((now + wait, seq), h);
+                                idle_slot = Some(slot);
+                            }
+                        }
                     }
                     Accepted::Hold { due, held: h } => {
                         seq += 1;
@@ -272,6 +323,26 @@ impl Inner {
                     previous.detach_all();
                 }
             }
+        }
+    }
+
+    /// `None` if `d`'s task may run now (taking a token), else how long until
+    /// its rate limit allows it.
+    fn rate_wait(
+        &self,
+        buckets: &mut HashMap<String, TokenBucket>,
+        d: &Delivery,
+        now: Instant,
+    ) -> Option<Duration> {
+        let task = &d.message.task;
+        let rate = self.executor.options(task).rate_limit?;
+        let bucket = buckets
+            .entry(task.clone())
+            .or_insert_with(|| TokenBucket::new(rate));
+        if bucket.can_consume(now) {
+            None
+        } else {
+            Some(bucket.expected_time(now))
         }
     }
 
@@ -329,6 +400,7 @@ impl Inner {
                     held: Held {
                         expires,
                         delivery: d,
+                        rate_limited: false,
                     },
                 }
             }
@@ -1352,6 +1424,76 @@ mod tests {
         assert_eq!(h.backend.stored("rn").unwrap().status, TaskState::Failure);
         let r = h.store.get("rn").await.unwrap().unwrap();
         assert_eq!(r.state, TaskState::Failure);
+    }
+
+    fn rate_limited(rate: f64) -> TaskOptions {
+        TaskOptions {
+            rate_limit: Some(rate),
+            ..TaskOptions::default()
+        }
+    }
+
+    fn run_instants(exec: &FakeExecutor) -> Vec<Instant> {
+        exec.runs.lock().unwrap().iter().map(|(_, t)| *t).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_task_runs_spaced() {
+        let broker = Arc::new(MemoryBroker::new());
+        for id in ["r1", "r2", "r3"] {
+            broker.push("celery", &message(id, "t.add", json!([1]), Msg::default()));
+        }
+        let mut exec = FakeExecutor::new(3, add_script());
+        exec.options.insert("t.add".into(), rate_limited(1.0));
+        let h = start(broker, exec);
+        h.wait_state("r3", TaskState::Success).await;
+        let runs = run_instants(&h.exec);
+        assert_eq!(runs.len(), 3);
+        for pair in runs.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(990), "{runs:?}");
+        }
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_hold_is_bounded() {
+        let broker = Arc::new(MemoryBroker::new());
+        for i in 0..10 {
+            let id = format!("b{i}");
+            broker.push("celery", &message(&id, "t.add", json!([1]), Msg::default()));
+        }
+        let mut exec = FakeExecutor::new(2, add_script());
+        exec.options.insert("t.add".into(), rate_limited(0.1));
+        let mut cfg = cfg();
+        cfg.sizing.concurrency = 2;
+        let h = start_with(broker, exec, cfg);
+        h.wait_state("b0", TaskState::Success).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.exec.run_count(), 1);
+        assert_eq!(h.broker.unacked_count(), 2, "at most `concurrency` held");
+        assert_eq!(h.broker.queue_len("celery"), 7);
+        h.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eta_message_respects_rate_limit() {
+        let broker = Arc::new(MemoryBroker::new());
+        broker.push(
+            "celery",
+            &message("now", "t.add", json!([1]), Msg::default()),
+        );
+        let eta = Msg {
+            eta: Some(Utc::now() + chrono::Duration::seconds(1)),
+            ..Msg::default()
+        };
+        broker.push("celery", &message("later", "t.add", json!([1]), eta));
+        let mut exec = FakeExecutor::new(2, add_script());
+        exec.options.insert("t.add".into(), rate_limited(0.5));
+        let h = start(broker, exec);
+        h.wait_state("later", TaskState::Success).await;
+        let runs = run_instants(&h.exec);
+        assert!(runs[1] - runs[0] >= Duration::from_millis(1990), "{runs:?}");
+        h.stop().await;
     }
 
     #[tokio::test(start_paused = true)]

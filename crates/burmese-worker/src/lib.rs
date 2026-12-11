@@ -5,6 +5,7 @@ pub mod error;
 pub mod ipc;
 pub mod options;
 pub mod pool;
+pub mod rate;
 pub mod run;
 pub mod sizing;
 
