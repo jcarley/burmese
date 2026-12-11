@@ -35,12 +35,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return zygote_main(args.app, args.socket, args.loglevel)
 
-    from burmese._app import load_app, setup_logging
+    from burmese._app import load_app, setup_logging, task_options
     from burmese._child.worker import serve
 
     app = load_app(args.app)
     setup_logging(app, args.loglevel)
-    return serve(app, args.socket, args.worker_id, args.threads, tasks=sorted(app.tasks.keys()))
+    return serve(app, args.socket, args.worker_id, args.threads, tasks=sorted(app.tasks.keys()),
+                 options=task_options(app))
 
 
 if __name__ == "__main__":

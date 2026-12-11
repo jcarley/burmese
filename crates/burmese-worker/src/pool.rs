@@ -15,6 +15,7 @@
 //! fails with Celery's `WorkerLostError`.
 use crate::config::{StartMethod, WorkerConfig};
 use crate::ipc::{FrameReader, Inbound, Outbound, parse_outcome};
+use crate::options::TaskOptions;
 use crate::sizing::{MemoryLimit, self_rss_kib, system_memory_max};
 use async_trait::async_trait;
 use burmese_core::result::ExceptionInfo;
@@ -195,6 +196,8 @@ pub struct WorkerInfo {
 pub trait Executor: Send + Sync {
     /// Task names the app registered (from the zygote's hello).
     fn registered(&self) -> &HashSet<String>;
+    /// `task`'s delivery options (Celery's defaults for an unknown name).
+    fn options(&self, task: &str) -> TaskOptions;
     /// Waits until in-flight < concurrency and some accepting worker has a free thread.
     async fn acquire(&self) -> Box<dyn Slot>;
 }
@@ -267,6 +270,7 @@ struct State {
     started: bool,
     shutting_down: bool,
     tasks: Option<Vec<String>>,
+    options: Option<HashMap<String, TaskOptions>>,
     /// The zygote process we spawned, while it's alive.
     zygote_pid: Option<u32>,
     /// Its control connection, once it said hello. Dropping it closes the socket.
@@ -309,6 +313,7 @@ struct Inner {
 pub struct ProcessPool {
     inner: Arc<Inner>,
     registered: HashSet<String>,
+    options: HashMap<String, TaskOptions>,
 }
 
 impl ProcessPool {
@@ -356,6 +361,7 @@ impl ProcessPool {
         let mut pool = Self {
             inner,
             registered: HashSet::new(),
+            options: HashMap::new(),
         };
         match cfg.start_method {
             StartMethod::Fork => spawn_zygote(&pool.inner).await?,
@@ -370,6 +376,7 @@ impl ProcessPool {
             }
         }
         pool.registered = st.tasks.clone().unwrap_or_default().into_iter().collect();
+        pool.options = st.options.clone().unwrap_or_default();
         drop(st);
         Ok(pool)
     }
@@ -475,6 +482,10 @@ impl Drop for ProcessPool {
 impl Executor for ProcessPool {
     fn registered(&self) -> &HashSet<String> {
         &self.registered
+    }
+
+    fn options(&self, task: &str) -> TaskOptions {
+        self.options.get(task).cloned().unwrap_or_default()
     }
 
     async fn acquire(&self) -> Box<dyn Slot> {
@@ -725,6 +736,7 @@ impl Inner {
         &self,
         pid: u32,
         tasks: Vec<String>,
+        options: Option<HashMap<String, TaskOptions>>,
         rss_kib: Option<u64>,
         tx: Writer,
     ) -> bool {
@@ -738,6 +750,9 @@ impl Inner {
         }
         st.zygote = Some(ZygoteConn { pid, tx });
         st.tasks.get_or_insert(tasks);
+        if st.options.is_none() {
+            st.options = options;
+        }
         drop(st);
         self.notify();
         true
@@ -803,6 +818,7 @@ impl Inner {
         wid: usize,
         pid: u32,
         tasks: Option<Vec<String>>,
+        options: Option<HashMap<String, TaskOptions>>,
         rss_kib: Option<u64>,
         tx: Writer,
     ) -> Option<u64> {
@@ -829,6 +845,9 @@ impl Inner {
         }
         if let Some(tasks) = tasks {
             st.tasks.get_or_insert(tasks);
+        }
+        if st.options.is_none() {
+            st.options = options;
         }
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut conn = Conn {
@@ -1332,8 +1351,9 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
             pid,
             tasks,
             rss_kib,
+            options,
         }) => {
-            if !inner.on_zygote_hello(pid, tasks, rss_kib, tx) {
+            if !inner.on_zygote_hello(pid, tasks, options, rss_kib, tx) {
                 return;
             }
             while let Some(frame) = next_frame(&cancel, &mut frames).await {
@@ -1357,8 +1377,10 @@ async fn handle_conn(inner: Arc<Inner>, stream: UnixStream) {
             pid,
             tasks,
             rss_kib,
+            options,
         }) => {
-            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, rss_kib, tx) else {
+            let Some(conn) = inner.on_worker_hello(worker_id, pid, tasks, options, rss_kib, tx)
+            else {
                 return;
             };
             while let Some(frame) = next_frame(&cancel, &mut frames).await {
@@ -1483,7 +1505,7 @@ mod tests {
 
     fn hello(inner: &Inner, pid: u32) -> Option<u64> {
         let (tx, _rx) = mpsc::unbounded_channel();
-        inner.on_worker_hello(0, pid, None, None, tx)
+        inner.on_worker_hello(0, pid, None, None, None, tx)
     }
 
     fn exits_within(child: &mut std::process::Child, limit: Duration) -> bool {

@@ -159,3 +159,21 @@ def custom_call(self, retry):
     if retry:
         raise self.retry(countdown=60)
     return [self.request.id, self.request.retries]
+
+
+def _attempt(task_id):
+    """How many times task ``task_id`` has started (1 on the first run)."""
+    r = redis.Redis.from_url(settings.CELERY_BROKER_URL)
+    return r.incr(f"testapp:attempts:{task_id}")
+
+
+@shared_task(bind=True, acks_late=True, reject_on_worker_lost=True)
+def late_dies_once(self):
+    if _attempt(self.request.id) == 1:
+        os._exit(1)
+    return "survived"
+
+
+@shared_task(rate_limit="60/m")
+def rate_limited():
+    return time.time()

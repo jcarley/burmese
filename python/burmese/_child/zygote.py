@@ -23,7 +23,7 @@ import threading
 import traceback
 from typing import Any
 
-from burmese._app import load_app, setup_logging
+from burmese._app import load_app, setup_logging, task_options
 from burmese._child import worker
 from burmese._child.worker import FrameBuffer, connect, encode
 
@@ -32,6 +32,7 @@ def main(app_spec: str, socket_path: str, loglevel: str = "WARNING") -> int:
     app = load_app(app_spec)
     setup_logging(app, loglevel)  # before forking: workers inherit it
     tasks = sorted(app.tasks.keys())
+    options = task_options(app)
     _close_django_connections()
     gc.collect()
     gc.freeze()  # keep the shared heap out of the children's GC passes (CoW)
@@ -48,7 +49,8 @@ def main(app_spec: str, socket_path: str, loglevel: str = "WARNING") -> int:
     signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
     signal.signal(signal.SIGCHLD, lambda *_: None)
 
-    hello = {"type": "zygote_hello", "pid": os.getpid(), "tasks": tasks, "rss_kib": worker.peak_rss_kib()}
+    hello = {"type": "zygote_hello", "pid": os.getpid(), "tasks": tasks, "rss_kib": worker.peak_rss_kib(),
+             "options": options}
     sock.sendall(encode(hello))
     children: dict[int, int] = {}  # pid -> worker_id
     buf = FrameBuffer()

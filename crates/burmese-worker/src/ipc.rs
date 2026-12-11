@@ -9,10 +9,12 @@
 //! - worker → supervisor: `hello` (with `tasks` when spawned), `done`
 //!   (with `drain: true` when the worker wants to be replaced).
 //! - supervisor → worker: `run`, `drain`.
+use crate::options::TaskOptions;
 use crate::pool::{Job, Outcome, OutcomeState};
 use burmese_core::result::ExceptionInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 /// Frames the children send.
@@ -25,6 +27,9 @@ pub enum Inbound {
         /// Peak RSS with the app loaded: every forked worker starts at least here.
         #[serde(default)]
         rss_kib: Option<u64>,
+        /// Each task's delivery options, by name.
+        #[serde(default)]
+        options: Option<HashMap<String, TaskOptions>>,
     },
     Forked {
         worker_id: usize,
@@ -44,6 +49,9 @@ pub enum Inbound {
         /// Peak RSS before running anything: this worker's baseline.
         #[serde(default)]
         rss_kib: Option<u64>,
+        /// With `tasks`, when spawned.
+        #[serde(default)]
+        options: Option<HashMap<String, TaskOptions>>,
     },
     Done {
         outcome: Value,
@@ -156,6 +164,27 @@ mod tests {
     use super::*;
     use serde_json::{Map, json};
 
+    #[test]
+    fn hello_options_parse() {
+        let frame = json!({
+            "type": "zygote_hello", "pid": 1, "tasks": ["a"],
+            "options": {"a": {"acks_late": true, "time_limit": 2.5}},
+        });
+        let Inbound::ZygoteHello { options, .. } = serde_json::from_value(frame).unwrap() else {
+            panic!("not a zygote hello");
+        };
+        let a = &options.unwrap()["a"];
+        assert!(a.acks_late && a.acks_on_failure && a.acks_on_timeout);
+        assert_eq!(a.time_limit, Some(2.5));
+        assert_eq!(a.rate_limit, None);
+        let bare = json!({"type": "hello", "worker_id": 0, "pid": 7});
+        let Inbound::Hello { options, .. } = serde_json::from_value(bare).unwrap() else {
+            panic!("not a hello");
+        };
+        assert_eq!(options, None);
+        assert_eq!(TaskOptions::default().acks_on_failure, true);
+    }
+
     #[tokio::test]
     async fn reads_frames_and_skips_garbage() {
         let data: &[u8] = b"{\"type\":\"forked\",\"worker_id\":1,\"pid\":42}\n\nnot json\n\
@@ -185,7 +214,8 @@ mod tests {
                 worker_id: 0,
                 pid: 7,
                 tasks: None,
-                rss_kib: None
+                rss_kib: None,
+                options: None,
             })
         );
         assert_eq!(

@@ -77,7 +77,14 @@ def peak_rss_kib() -> int:
     return maxrss // 1024 if sys.platform == "darwin" else maxrss
 
 
-def serve(app: Any, socket_path: str, worker_id: int, threads: int, tasks: list[str] | None = None) -> int:
+def serve(
+    app: Any,
+    socket_path: str,
+    worker_id: int,
+    threads: int,
+    tasks: list[str] | None = None,
+    options: dict[str, dict] | None = None,
+) -> int:
     """Run jobs from the supervisor on ``threads`` threads until drained."""
     sock = connect(socket_path)
     lock = threading.Lock()
@@ -98,6 +105,7 @@ def serve(app: Any, socket_path: str, worker_id: int, threads: int, tasks: list[
     }
     if tasks is not None:  # spawned workers stand in for the zygote's hello
         hello["tasks"] = tasks
+        hello["options"] = options
     send(hello)
 
     pool = ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix=f"burmese-w{worker_id}")

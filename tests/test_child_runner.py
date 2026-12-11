@@ -333,3 +333,26 @@ def test_loads_matches_types_fixture(version):
     }
     assert args == [expected]
     assert (args, kwargs, embed) == tuple(kombu_json.loads(body))
+
+
+def test_task_options_resolves_celery_attributes(django_app):
+    from sampleapp import tasks  # noqa: F401 - registers the tasks
+
+    from burmese._app import task_options
+
+    opts = task_options(django_app)
+    assert opts["sampleapp.tasks.add"] == {
+        "acks_late": False,
+        "reject_on_worker_lost": False,
+        "acks_on_failure": True,
+        "acks_on_timeout": True,
+        "ignore_result": False,
+        "store_errors_even_if_ignored": False,
+        "track_started": False,
+        "time_limit": None,
+        "soft_time_limit": None,
+        "rate_limit": None,
+    }
+    assert opts["sampleapp.tasks.rate_limited"]["rate_limit"] == 1.0
+    late = opts["sampleapp.tasks.late_dies_once"]
+    assert late["acks_late"] is True and late["reject_on_worker_lost"] is True

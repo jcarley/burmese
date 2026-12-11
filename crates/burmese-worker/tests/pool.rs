@@ -3,7 +3,8 @@
 //! Needs `BURMESE_PY` (the repo venv python with burmese installed; `make test-rust`
 //! sets it). Without it every test is skipped at runtime.
 use burmese_worker::{
-    Executor, Job, Outcome, OutcomeState, PoolError, ProcessPool, Sizing, StartMethod, WorkerConfig,
+    Executor, Job, Outcome, OutcomeState, PoolError, ProcessPool, Sizing, StartMethod, TaskOptions,
+    WorkerConfig,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -431,4 +432,24 @@ async fn concurrency_bounds_in_flight() {
     assert_eq!(out.result, json!(2));
     drop(slots);
     stop(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_exposes_task_options() {
+    for method in [StartMethod::Fork, StartMethod::Spawn] {
+        let Some(mut cfg) = config(1, 1) else { return };
+        cfg.start_method = method;
+        let pool = start(&cfg).await;
+        let late = pool.options("sampleapp.tasks.late_dies_once");
+        assert!(
+            late.acks_late && late.reject_on_worker_lost,
+            "{method:?}: {late:?}"
+        );
+        assert_eq!(
+            pool.options("sampleapp.tasks.rate_limited").rate_limit,
+            Some(1.0)
+        );
+        assert_eq!(pool.options("nope"), TaskOptions::default());
+        stop(pool).await;
+    }
 }

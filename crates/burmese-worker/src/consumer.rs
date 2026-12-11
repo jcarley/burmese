@@ -579,13 +579,14 @@ pub fn build_job(d: &Delivery, hostname: &str) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::TaskOptions;
     use crate::pool::{OutcomeState, Slot};
     use base64::Engine;
     use burmese_core::memory::{MemoryBackend, MemoryBroker, MemoryStateStore};
     use burmese_core::state::TaskState;
     use chrono::DateTime;
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use tokio::sync::{OwnedSemaphorePermit, Semaphore};
     use tokio::task::JoinHandle;
@@ -600,6 +601,7 @@ mod tests {
         /// When set, every job waits for a permit from here before returning.
         gate: Option<Arc<Semaphore>>,
         runs: Mutex<Vec<(Job, Instant)>>,
+        options: HashMap<String, TaskOptions>,
     }
 
     impl FakeExecutor {
@@ -613,6 +615,7 @@ mod tests {
                 script,
                 gate: None,
                 runs: Mutex::new(Vec::new()),
+                options: HashMap::new(),
             }
         }
 
@@ -633,6 +636,10 @@ mod tests {
     impl Executor for ArcExec {
         fn registered(&self) -> &HashSet<String> {
             &self.0.registered
+        }
+
+        fn options(&self, task: &str) -> TaskOptions {
+            self.0.options.get(task).cloned().unwrap_or_default()
         }
 
         async fn acquire(&self) -> Box<dyn Slot> {
