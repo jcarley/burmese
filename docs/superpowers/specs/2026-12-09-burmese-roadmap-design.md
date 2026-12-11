@@ -1,7 +1,7 @@
 # Burmese roadmap: feature order and iterations
 
 Date: 2026-12-09
-Status: approved; iterations 0–3 done (see Progress)
+Status: approved; iterations 0–4 done (see Progress)
 
 ## Intent
 
@@ -19,8 +19,8 @@ Update this table, and the status line under each iteration, when an iteration i
 | 1. Worker MVP | Done | before `870701b` |
 | 2. Dashboard v1 | Done | `870701b` |
 | 3. Dashboard v2 | Done | `d2cfa50` |
-| 4. Task options and reliability | Next | |
-| 5. Python package as a drop-in | Not started | |
+| 4. Task options and reliability | Done | `4bfe145` |
+| 5. Python package as a drop-in | Next | |
 | 6. Workflows (canvas) | Not started | |
 | 7. Built-in scheduler | Not started | |
 | 8. Celery operational compatibility | Not started | |
@@ -198,7 +198,7 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 
 ### Iteration 4: Task options and reliability
 
-**Status: next.**
+**Status: done** (`4bfe145`).
 
 - `acks_late`, `reject_on_worker_lost`, `acks_on_failure_or_timeout`, `ignore_result`, `track_started` (`STARTED`).
 - `soft_time_limit` (`SoftTimeLimitExceeded` raised in the task thread) and `time_limit` (kill the worker process; other in-flight tasks in it get `WorkerLostError`; documented, with `--threads 1` as the Celery-identical option).
@@ -207,6 +207,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - **Done when:** each option behaves as Celery documents, checked against the same task under real Celery.
 
 ### Iteration 5: Python package as a drop-in (Celery leaves the environment)
+
+**Status: next.**
 
 - `from burmese import Celery, shared_task, Task`; `app.task` / `bind=True` / `base=`.
 - `.delay()` / `.apply_async()` (`countdown`, `eta`, `expires`, `queue`, `priority`) publishing through Rust.
