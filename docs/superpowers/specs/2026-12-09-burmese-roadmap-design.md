@@ -1,7 +1,7 @@
 # Burmese roadmap: feature order and iterations
 
 Date: 2026-12-09
-Status: approved; iterations 0–4 done (see Progress)
+Status: approved; iterations 0–5 done (see Progress)
 
 ## Intent
 
@@ -20,8 +20,8 @@ Update this table, and the status line under each iteration, when an iteration i
 | 2. Dashboard v1 | Done | `870701b` |
 | 3. Dashboard v2 | Done | `d2cfa50` |
 | 4. Task options and reliability | Done | `4bfe145` |
-| 5. Python package as a drop-in | Next | |
-| 6. Workflows (canvas) | Not started | |
+| 5. Python package as a drop-in | Done | `b839d91` |
+| 6. Workflows (canvas) | Next | |
 | 7. Built-in scheduler | Not started | |
 | 8. Celery operational compatibility | Not started | |
 
@@ -208,7 +208,7 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 
 ### Iteration 5: Python package as a drop-in (Celery leaves the environment)
 
-**Status: next.**
+**Status: done** (`b839d91`).
 
 - `from burmese import Celery, shared_task, Task`; `app.task` / `bind=True` / `base=`.
 - `.delay()` / `.apply_async()` (`countdown`, `eta`, `expires`, `queue`, `priority`) publishing through Rust.
@@ -220,6 +220,8 @@ Each iteration lists its scope and **done when**. Out-of-scope items are pushed 
 - **Done when:** the Django test app switches its imports from `celery` to `burmese`, the same test suite passes with Celery uninstalled, and Burmese clients and real Celery workers still interoperate on the same Redis.
 
 ### Iteration 6: Workflows (canvas)
+
+**Status: next.**
 
 - `link` / `link_error`, `chain`, `group` (`celery-taskset-meta-*`), and `chord`, compatible with Celery's native Redis join keys (`.j`, `.t`, `.s`, plus 5.7's `.d`/`.c` claim keys).
 - Built-in tasks `celery.map`, `celery.starmap`, `celery.chunks`.
