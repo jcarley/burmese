@@ -233,3 +233,27 @@ def rejects():
 @shared_task(time_limit=2)
 def hard_limited():
     time.sleep(30)
+
+
+@shared_task(soft_time_limit=1, time_limit=10)
+def soft_limited():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    try:
+        time.sleep(5)
+    except SoftTimeLimitExceeded:
+        return "soft"
+    return "not interrupted"
+
+
+@shared_task(soft_time_limit=1, time_limit=10)
+def soft_limited_cpu():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    end = time.monotonic() + 5
+    try:
+        while time.monotonic() < end:
+            pass
+    except SoftTimeLimitExceeded:
+        return "soft"
+    return "not interrupted"

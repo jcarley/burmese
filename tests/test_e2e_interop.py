@@ -281,3 +281,10 @@ def test_hard_limit_sibling_worker_lost(django_app, one_process_two_threads):
     with pytest.raises(Exception) as ei:
         sibling.get(timeout=10)
     assert type(ei.value).__name__ == "WorkerLostError"
+
+
+def test_soft_time_limit_threads(django_app, one_process_two_threads):
+    """With several threads the limit is an async exception: it interrupts
+    Python code (here a busy loop), not a blocking C call."""
+    t = _tasks()
+    assert t.soft_limited_cpu.delay().get(timeout=10) == "soft"

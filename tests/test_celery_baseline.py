@@ -172,3 +172,8 @@ def test_hard_time_limit(django_app, celery_worker):
         t.hard_limited.delay().get(timeout=20)
     assert type(ei.value).__name__ == "TimeLimitExceeded"
     assert t.add.delay(1, 1).get(timeout=10) == 2
+
+
+def test_soft_time_limit_interrupts_sleep(django_app, celery_worker):
+    t = _tasks()
+    assert t.soft_limited.delay().get(timeout=10) == "soft"
